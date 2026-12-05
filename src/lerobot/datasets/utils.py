@@ -207,10 +207,11 @@ def unflatten_dict(d: dict, sep: str = "/") -> dict:
     return outdict
 
 
-def serialize_dict(stats: dict[str, torch.Tensor | np.ndarray | dict]) -> dict:
+def serialize_dict(stats: dict) -> dict:
     """Serialize a dictionary containing tensors or numpy arrays to be JSON-compatible.
 
     Converts torch.Tensor, np.ndarray, and np.generic types to lists or native Python types.
+    Preserves string metadata such as the action space and mode.
 
     Args:
         stats (dict): A dictionary that may contain non-serializable numeric types.
@@ -229,7 +230,7 @@ def serialize_dict(stats: dict[str, torch.Tensor | np.ndarray | dict]) -> dict:
             serialized_dict[key] = value
         elif isinstance(value, np.generic):
             serialized_dict[key] = value.item()
-        elif isinstance(value, (int | float)):
+        elif isinstance(value, (int | float | str)):
             serialized_dict[key] = value
         else:
             raise NotImplementedError(f"The value '{value}' of type '{type(value)}' is not supported.")

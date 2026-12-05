@@ -14,7 +14,7 @@ export HF_LEROBOT_HOME="$PROJ_ROOT/data"
 if [[ -n "${RESUME_CONFIG:-}" ]]; then
     TRAIN_ARGS=(--config_path="$RESUME_CONFIG" --resume=true)
 else
-    INIT_CHECKPOINT_PATH=/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/outputs/wsa1_5_1w5/2026_11_22_08_52_47/checkpoints/030000/pretrained_model
+    INIT_CHECKPOINT_PATH=/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/outputs/wsa1_5_midtrain/2026_11_27_16_22_39/checkpoints/010000/pretrained_model
     RETARGET_STATS_DIR=/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/stats/midtrain_delta_h32_s3_r1_active
     DATA_ROOT="${DATA_ROOT:-/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/data/pre-train}"
     DATASET_REPO_ID="${DATASET_REPO_ID:-}"
@@ -69,8 +69,8 @@ with open(sys.argv[1], "w", encoding="utf-8") as output:
         --policy.goal_lr="${GOAL_LR:-1e-5}" --policy.heads_lr="${HEADS_LR:-1e-5}"
         --policy.action_lr="${ACTION_LR:-1e-4}"
         --policy.action_scheduler_decay_lr_ratio=0.01
-        --policy.scheduler_warmup_steps="${SCHEDULER_WARMUP_STEPS:-5000}"
-        --policy.scheduler_decay_steps="${SCHEDULER_DECAY_STEPS:-200000}"
+        --policy.scheduler_warmup_steps="${SCHEDULER_WARMUP_STEPS:-500}"
+        --policy.scheduler_decay_steps="${SCHEDULER_DECAY_STEPS:-190000}"
         --policy.scheduler_decay_lr_ratio="${SCHEDULER_DECAY_LR_RATIO:-0.1}"
         --policy.gradient_checkpointing="${GRADIENT_CHECKPOINTING:-true}"
         --policy.gradient_accumulation_steps="${GRAD_ACCUM_STEPS:-1}"
@@ -88,8 +88,8 @@ with open(sys.argv[1], "w", encoding="utf-8") as output:
         --dataset.idle_motion_threshold="${IDLE_MOTION_THRESHOLD:-0.03}"
         --dataset.idle_rotation_threshold="${IDLE_ROTATION_THRESHOLD:-0.1}"
         --output_dir="${OUTPUT_DIR:-outputs/wsa1_5_midtrain/$(date +%Y_%m_%d_%H_%M_%S)}"
-        --steps="${STEPS:-200000}" --batch_size="${BATCH_SIZE:-64}" --num_workers="${NUM_WORKERS:-10}"
-        --log_freq="${LOG_FREQ:-20}" --save_freq="${SAVE_FREQ:-10000}" --eval_freq="${EVAL_FREQ:-100}"
+        --steps="${STEPS:-190000}" --batch_size="${BATCH_SIZE:-64}" --num_workers="${NUM_WORKERS:-10}"
+        --log_freq="${LOG_FREQ:-50}" --save_freq="${SAVE_FREQ:-10000}" --eval_freq="${EVAL_FREQ:-1000}"
         --wandb.enable="${WANDB_ENABLE:-true}" --wandb.mode="${WANDB_MODE:-offline}"
     )
     [[ -z "${WEIGHT_RULES_PATH:-}" ]] || TRAIN_ARGS+=(--dataset.weight_rules_path="$WEIGHT_RULES_PATH")

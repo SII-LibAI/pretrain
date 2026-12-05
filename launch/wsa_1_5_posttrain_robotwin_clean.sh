@@ -85,7 +85,7 @@ else
         --dataset.root="$DATA_ROOT"
         --dataset.repo_id="$DATASET_REPO_ID"
         --dataset.future_frames="${FUTURE_FRAMES:-8}"
-        --dataset.frame_stride="${FRAME_STRIDE:-4}"
+        --dataset.frame_stride="${FRAME_STRIDE:-6}"
         --dataset.rgb_height="${RGB_HEIGHT:-384}"
         --dataset.rgb_width="${RGB_WIDTH:-320}"
         --dataset.motion_height="${MOTION_HEIGHT:-192}"

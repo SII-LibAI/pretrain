@@ -29,7 +29,7 @@ WORKSPACE_ROOT="$(dirname "${REPO_ROOT}")"
 # ============================================================
 # Checkpoint & output
 # ============================================================
-PRETRAINED_CKPT="${PRETRAINED_CKPT:-${REPO_ROOT}/outputs/wsa1_5_robotwin/2026_10_31_08_40_08/checkpoints/010000/pretrained_model}"
+PRETRAINED_CKPT="${PRETRAINED_CKPT:-}"
 
 OUTPUT_ROOT="${OUTPUT_ROOT:-${REPO_ROOT}/evaluation/RoboTwin/output/eval_10000_demo_randomized}"
 
@@ -367,3 +367,4 @@ if [[ -f "${FAIL_FILE}" ]]; then
 fi
 
 echo "All requested RoboTwin tasks are complete. Logs: ${LOG_ROOT}"
+

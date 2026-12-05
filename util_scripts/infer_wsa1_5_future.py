@@ -1,15 +1,21 @@
 """
 cd /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series
+WAN_MODEL_PATH=/inspire/hdd/global_user/zhangjianing-253108140206/dataset/model/wan
 python util_scripts/infer_wsa1_5_future.py \
-    --checkpoint /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/outputs/wsa1_5_1w5/2026_11_22_08_52_47/checkpoints/010000/pretrained_model \
-    --dataset-root /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/data/ego/Egodex-LerobotV3/extra/basic_pick_place \
-    --output /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/outputs/future/filter_1w/egodex/00 \
+    --checkpoint /inspire/hdd/global_user/zhangjianing-253108140206/pretrain/outputs/wsa1_5_pretrain-robotwin/2026_11_29_09_36_36/checkpoints/005000/pretrained_model \
+    --dataset-root /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/data/RoboTwin/place_dual_shoes/aloha-agilex_clean_50 \
+    --output /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/outputs/future/robotwin_clean/03 \
     --device cuda \
-    --seed 0 \
-    --omega-checkpoint /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/DATASET/model/vggt-omega/vggt_omega_1b_256_text.pt
+    --seed 42 \
+    --omega-checkpoint /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/DATASET/model/vggt-omega/vggt_omega_1b_256_text.pt \
+    --text-encoder-path "$WAN_MODEL_PATH/models_t5_umt5-xxl-enc-bf16.pth" \
+    --tokenizer-path "$WAN_MODEL_PATH/google/umt5-xxl"
+    
+--with-action --external-stats-path /path/to/robotwin/stats.json    
 """
 """从 LeRobot V3 抽取当前观测和文本，按 checkpoint 配置预测未来 RGB。"""
 import argparse
+import json
 from pathlib import Path
 import sys
 import subprocess
@@ -50,20 +56,37 @@ def load_observation(args, config):
         raise IndexError(f"数据集中不存在 episode {episode}：{root}")
     data.root, data.repo_id, data.episodes = root, root.name, [episode]
     base = LeRobotDataset(root.name, root=root, episodes=[episode], video_backend=data.video_backend)
-    if config.enable_action and not (root / "meta/annotations/action.parquet").is_file():
-        from lerobot.datasets.factory import _apply_dataset_stats_overrides
+    if args.with_action:
+        from lerobot.dataset_schemas import get_schema
 
-        _apply_dataset_stats_overrides(training, base)
+        if (root / "meta/annotations/action.parquet").is_file():
+            raise ValueError("--with-action requires a native robot dataset, not retarget annotations")
+        data.action_mode = config.action_mode
+        stats_path = args.external_stats_path or args.checkpoint / "stats.json"
+        if args.external_stats_path is not None and not stats_path.is_file():
+            raise FileNotFoundError(stats_path)
+        stats = json.loads(stats_path.read_text(encoding="utf-8")) if stats_path.is_file() else {}
+        if args.external_stats_path is None:
+            stats = stats.get(base.meta.robot_type, {})
+        schema = get_schema(base.meta.robot_type)
+        missing = set(schema.get_state_keys() + schema.get_action_keys()) - stats.keys()
+        if missing:
+            raise ValueError(f"{stats_path}: missing action statistics for {base.meta.robot_type!r}: {sorted(missing)}; "
+                             "provide --external-stats-path for this dataset and action mode")
+        base.meta.stats.update(stats)
     dataset = WSA1_5Dataset(base, data, include_3d_targets=False, training=False,
-                           action_config=config if config.enable_action else None)
-    if dataset.retarget_source is not None:
-        raise ValueError("当前脚本不支持需要选择虚拟 embodiment 的 retarget 数据，请使用普通 LeRobot V3 数据集")
-    frame = args.frame_index if args.frame_index is not None else int(rng.integers(len(dataset)))
-    positions = np.flatnonzero(dataset.frame_indices[dataset.sample_indices] == frame)
-    if len(positions) != 1:
-        raise IndexError(f"episode {episode} 中不存在唯一的 frame_index={frame}")
-    position = int(positions[0])
+                           action_config=config if args.with_action else None)
+    if not len(dataset):
+        raise ValueError(f"episode {episode} contains no eligible frames: {root}")
+    if args.frame_index is None:
+        position = int(rng.integers(len(dataset)))
+    else:
+        positions = np.flatnonzero(dataset.frame_indices[dataset.sample_indices] == args.frame_index)
+        if len(positions) != 1:
+            raise IndexError(f"episode {episode} 中不存在唯一的 frame_index={args.frame_index}")
+        position = int(positions[0])
     index = int(dataset.sample_indices[position])
+    frame = int(dataset.frame_indices[index])
     segment = dataset.segments[int(dataset.segment_for_sample[position])]
     # Read only current RGB; __getitem__ would also decode future supervision and motion.
     views, flags = zip(*(dataset._decode(key, [dataset.timestamps[index]], episode)
@@ -89,7 +112,7 @@ def load_action_condition(reference, config):
     dataset, index, _ = reference
     codec = dataset.action_codec
     if not codec.has_state:
-        raise ValueError("Action checkpoint 的视频推理需要当前 state")
+        raise ValueError("--with-action requires the current robot state")
     table = dataset.base.hf_dataset.select_columns(codec.state_keys).with_format("arrow")[index:index + 1]
     inputs = codec.encode({key: table[key][0].as_py() for key in codec.state_keys})
     if config.num_history_frame:
@@ -277,7 +300,9 @@ def save_prediction(output, observed, prediction, config, source, gt):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Predict future RGB, motion and depth from current RGB and text. "
+                    "Use --with-action to additionally condition on native robot state and run Action.")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--dataset-root", type=Path, required=True, help="LeRobot V3 数据集或数据集父目录")
     parser.add_argument("--episode-index", type=int, help="原始 episode ID；省略则随机抽取")
@@ -286,6 +311,8 @@ def main():
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--omega-checkpoint", type=Path, help="256 Text-Alignment Omega 权重；默认使用模型配置中的路径")
+    parser.add_argument("--with-action", action="store_true", help="Joint world/action rollout using native robot state")
+    parser.add_argument("--external-stats-path", type=Path, help="Target robot stats for --with-action")
     text = parser.add_mutually_exclusive_group()
     text.add_argument("--text-cache", type=Path, help="已有的文本 embedding 缓存目录")
     text.add_argument("--text-encoder-path", type=Path, help="离线文本 checkpoint 的外部 UMT5 权重")
@@ -297,6 +324,8 @@ def main():
         parser.error("指定 frame-index 时也需要指定 episode-index")
     if bool(args.text_encoder_path) != bool(args.tokenizer_path):
         parser.error("text-encoder-path 和 tokenizer-path 必须同时提供")
+    if args.external_stats_path is not None and not args.with_action:
+        parser.error("--external-stats-path requires --with-action")
     if args.output.exists() and (not args.output.is_dir() or any(args.output.iterdir())):
         raise FileExistsError(f"输出目录必须为空：{args.output}")
 
@@ -311,6 +340,8 @@ def main():
     config = PreTrainedConfig.from_pretrained(args.checkpoint)
     if not isinstance(config, WSA1_5Config) or not config.enable_rgb:
         raise ValueError("需要启用 RGB 分支的 WSA1.5 checkpoint")
+    if args.with_action and not config.enable_action:
+        parser.error("--with-action requires an Action checkpoint")
     if not config.enable_3d_queries:
         raise ValueError("深度解码需要 checkpoint 启用 G/3D queries")
     omega_path = args.omega_checkpoint or config.omega_checkpoint_path
@@ -336,15 +367,16 @@ def main():
                                           config.max_text_length, config.text_dim)
         condition = {"text_embedding": context.to(args.device), "text_valid": text_valid.to(args.device)}
         del encoder, tokenizer
-    if config.enable_action:
-        # This video-only command uses RGB's step count for the joint rollout.
+    if args.with_action:
+        # Use RGB's step count for the joint rollout in this visualization.
         config.action_sampler_steps = config.sampler_steps
     policy = WSA1_5_Policy.from_pretrained(args.checkpoint, config=config).eval()
     print(f"样本：{source['dataset_root']} episode={source['episode_index']} frame={source['frame_index']}", flush=True)
     print(f"预测未来 {config.future_frames} 帧，尺寸 {config.rgb_height}x{config.rgb_width}，"
           f"采样步数 {config.sampler_steps}", flush=True)
-    source.update(checkpoint=str(args.checkpoint.resolve()), enable_action=config.enable_action)
-    if config.enable_action:
+    source.update(checkpoint=str(args.checkpoint.resolve()), enable_action=config.enable_action,
+                  with_action=args.with_action)
+    if args.with_action:
         batch = {"observed_rgb": observed.to(args.device), "observed_valid": valid.to(args.device),
                  "condition_text": [prompt], **condition,
                  **{key: value.to(args.device) for key, value in load_action_condition(reference, config).items()}}
@@ -364,8 +396,10 @@ def main():
     source["future_frame_valid"] = gt[2].tolist()
     save_prediction(args.output, observed, prediction, config, source, gt)
     print(f"已保存当前图、逐时刻 RGB/motion 对比及目标 3D 深度对比：{args.output}")
-    return {"prompt": prompt, "seed": args.seed, "future_frames": config.future_frames,
-            "sampler_steps": config.sampler_steps, **source}
+    metadata = {"prompt": prompt, "seed": args.seed, "future_frames": config.future_frames,
+                "sampler_steps": config.sampler_steps, **source}
+    (args.output / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+    return metadata
 
 
 if __name__ == "__main__":
