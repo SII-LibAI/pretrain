@@ -44,6 +44,7 @@ def test_snapshot_saves_exact_prompt_images_and_masks_without_changing_rng(
     assert 0 <= index < 2 and metadata["sample_id"] == batch["sample_id"][index]
     assert (directory / "prompt.txt").read_text(encoding="utf-8") == batch["condition_text"][index]
     assert metadata["future_frame_valid"] == batch["future_frame_valid"][index].tolist()
+    assert "action" not in metadata and "action_valid_mask" not in metadata
     assert metadata["observed_view_valid"] == [True, False, False]
     assert metadata["goal_view_valid"] == [annotations, False, False]
     assert metadata["current_motion_valid"] == motion_present
@@ -98,10 +99,13 @@ def test_action_snapshot_respects_endframe_goal_and_validity(
     dataset.config.rgb_height, dataset.config.rgb_width = 96, 32
     dataset.config.motion_height = dataset.config.motion_width = 32
     dataset.include_3d_targets = include_3d_targets
-    batch = wsa1_5_collate([dataset[3]])
+    batch = wsa1_5_collate([dataset[3], dataset[39]])
     seen.clear()
     directory = save_training_sample(batch, dataset, tmp_path / "validation", 20)
     metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
+    index = metadata["batch_index"]
+    assert metadata["action"] == batch["targets"]["action"][index].tolist()
+    assert metadata["action_valid_mask"] == batch["targets"]["action_valid_mask"][index].tolist()
     goal = np.asarray(Image.open(directory / "goal.png"))
     assert metadata["goal_view_valid"] == [expected_frame is not None, False, False]
     assert metadata["metadata_valid"] == (subtask and annotations)

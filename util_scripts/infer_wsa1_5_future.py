@@ -68,7 +68,7 @@ def load_observation(args, config):
         stats = json.loads(stats_path.read_text(encoding="utf-8")) if stats_path.is_file() else {}
         if args.external_stats_path is None:
             stats = stats.get(base.meta.robot_type, {})
-        schema = get_schema(base.meta.robot_type)
+        schema = get_schema(base.meta.robot_type).for_action_space(config.action_space)
         missing = set(schema.get_state_keys() + schema.get_action_keys()) - stats.keys()
         if missing:
             raise ValueError(f"{stats_path}: missing action statistics for {base.meta.robot_type!r}: {sorted(missing)}; "

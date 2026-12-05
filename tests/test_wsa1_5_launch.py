@@ -132,6 +132,9 @@ def test_midtrain_launcher_online_unified_settings_and_resume(tmp_path, bash):
            "INIT_CHECKPOINT_PATH": "/tmp/stage1", "RETARGET_STATS_DIR": "/tmp/stats",
            "DATASET_REPO_ID": "/tmp/native /tmp/human /tmp/umi", "EMBODIMENTS": '["piper","ur7e_wuji"]',
            "ACTION_MODE": "abs", "ACTION_CHUNK_SIZE": "16", "ACTION_FRAME_STRIDE": "2",
+           "SCHEDULER_WARMUP_STEPS": "2000", "SCHEDULER_DECAY_STEPS": "200000",
+           "SCHEDULER_DECAY_LR_RATIO": "0.1", "ACTION_SCHEDULER_WARMUP_STEPS": "0",
+           "ACTION_SCHEDULER_DECAY_STEPS": "100000", "ACTION_SCHEDULER_DECAY_LR_RATIO": "0.01",
            "OUTPUT_DIR": (tmp_path / "midtrain").as_posix(),
            "TMPDIR": tmp_path.as_posix(),
            "PET_NNODES": "1", "PET_NPROC_PER_NODE": "1", "PET_NODE_RANK": "0"}
@@ -149,6 +152,13 @@ def test_midtrain_launcher_online_unified_settings_and_resume(tmp_path, bash):
     assert config.policy.action_mode == config.dataset.action_mode == "abs"
     assert config.policy.action_chunk_size == 16 and config.policy.action_frame_stride == 2
     assert config.policy.future_frames == config.dataset.future_frames
+    schedules = config.policy.get_scheduler_preset().group_schedules
+    assert schedules["action"]["num_warmup_steps"] == 0
+    assert schedules["action"]["num_decay_steps"] == 100000
+    assert schedules["action"]["decay_lr"] == pytest.approx(config.policy.action_lr * 0.01)
+    assert schedules["rgb"]["num_warmup_steps"] == 2000
+    assert schedules["rgb"]["num_decay_steps"] == 200000
+    assert schedules["rgb"]["decay_lr"] == pytest.approx(config.policy.rgb_lr * 0.1)
     env["RESUME_CONFIG"] = "/tmp/train_config.json"
     assert run() == ["--config_path=/tmp/train_config.json", "--resume=true"]
 

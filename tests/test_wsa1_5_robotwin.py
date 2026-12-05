@@ -323,10 +323,10 @@ def test_wsa_dispatch_requests_joint_observations_and_qpos(tmp_path, monkeypatch
 
     monkeypatch.setattr(sys, "argv", ["inference.py", "--ckpt-path", str(tmp_path)])
     args = inference.parse_args()
-    assert args.robot_type == "aloha"
+    assert args.robot_type == "robotwin"
     assert args.action_sampler_steps is None
     task_args = {"data_type": {"endpose": False}}
-    agent = SimpleNamespace(step=lambda *args: None, reset=lambda *args: None, action_type=WSA1_5Agent.action_type)
+    agent = SimpleNamespace(step=lambda *args: None, reset=lambda *args: None, action_type="qpos")
     calls = []
     monkeypatch.setattr(inference, "require_robotwin", lambda: ("unused", RuntimeError, None))
     monkeypatch.setattr(inference, "build_task_args", lambda *args: task_args)
@@ -335,7 +335,7 @@ def test_wsa_dispatch_requests_joint_observations_and_qpos(tmp_path, monkeypatch
     monkeypatch.setattr(inference, "run_episodes", lambda *args: calls.append(args))
     inference.infer_once(args)
     assert calls[0][-1] == "qpos"
-    assert calls[0][2]["data_type"] == {"endpose": False, "qpos": True, "rgb": True}
+    assert calls[0][2]["data_type"] == {"endpose": True, "qpos": True, "rgb": True}
 
 
 def bash_executable():
@@ -370,7 +370,8 @@ def test_launcher_keeps_checkpoint_settings_and_paths(tmp_path, monkeypatch, sam
     assert options["--action-mode"] == options["--dtype"] == "auto"
     assert options["--infer-horizon"] == "0" and options["--text-device"] == "cpu"
     assert options["--stats-path"].endswith("config.json")
-    assert options["--robot-type"] == "aloha"
+    assert options["--robot-type"] == "robotwin"
+    assert options["--action-space"] == options["--control"] == "auto"
     assert options.get("--action-sampler-steps") == sampler_steps
     monkeypatch.setattr("sys.argv", command[2:])
     assert inference.parse_args().action_sampler_steps == (int(sampler_steps) if sampler_steps else None)
@@ -477,7 +478,7 @@ def test_official_get_obs_and_take_action_accept_codec_roundtrip(tmp_path, offic
     normalized = codec.encode({key: value[0] for key, value in raw.items()}, {"action": torch.from_numpy(target)[None]})["action"]
     physical = codec.decode(normalized[None], raw)[0, 0].numpy()
     action = prepare_action(physical, codec)
-    env.take_action(action, action_type=WSA1_5Agent.action_type)
+    env.take_action(action, action_type="qpos")
     assert env.take_action_cnt == 1 and len(paths) == 2
     np.testing.assert_allclose(paths[0][-1], target[:6], atol=1e-6)
     np.testing.assert_allclose(paths[1][-1], target[7:13], atol=1e-6)

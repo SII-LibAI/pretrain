@@ -17,6 +17,12 @@ if [[ -n "${RESUME_CONFIG:-}" ]]; then
     TRAIN_ARGS=(--config_path="$RESUME_CONFIG" --resume=true)
 else
     DATA_ROOT="${DATA_ROOT:-/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/data/RoboTwin}"
+    ACTION_SPACE="${ACTION_SPACE:-legacy}"
+    case "$ACTION_SPACE" in
+        legacy) default_dim=16 ;;
+        unified72) default_dim=72 ;;
+        *) echo "ACTION_SPACE must be legacy or unified72" >&2; exit 2 ;;
+    esac
     INIT_CHECKPOINT_PATH="${INIT_CHECKPOINT_PATH:-/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/outputs/wsa1_5_smoketest/2026_11_13_11_13_44/checkpoints/005000/pretrained_model}"
     DATASET_REPO_ID="${DATASET_REPO_ID:-}"
     # 只发现 Clean 数据集
@@ -49,8 +55,9 @@ else
         --policy.enable_rgb="${ENABLE_RGB:-true}"
         --policy.enable_motion="${ENABLE_MOTION:-true}"
         --policy.enable_3d_queries="${ENABLE_3D_QUERIES:-true}"
-        --policy.state_dim="${STATE_DIM:-16}"
-        --policy.action_dim="${ACTION_DIM:-16}"
+        --policy.action_space="$ACTION_SPACE"
+        --policy.state_dim="${STATE_DIM:-$default_dim}"
+        --policy.action_dim="${ACTION_DIM:-$default_dim}"
         --policy.action_hidden_dim="${ACTION_HIDDEN_DIM:-1024}"
         --policy.action_ffn_dim="${ACTION_FFN_DIM:-4096}"
         --policy.action_chunk_size="${ACTION_CHUNK_SIZE:-32}"
@@ -97,7 +104,7 @@ else
         --dataset.allow_endframe_3d="${ALLOW_ENDFRAME_3D:-true}"
         --dataset.image_augment="${IMAGE_AUGMENT:-false}"
         --dataset.object_paste="${OBJECT_PASTE:-false}"
-        --dataset.external_stats_path="${EXTERNAL_STATS_PATH:-/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/magic_repo/WSA_Dev1/norm_stats_32/robotwin_clean/stats.json}"
+        --dataset.external_stats_path="${EXTERNAL_STATS_PATH:-$HF_LEROBOT_HOME/stats/robotwin/$ACTION_SPACE/${ACTION_MODE:-delta}/stats.json}"
         --dataset.image_augmentation_config="${IMAGE_AUGMENTATION_CONFIG:-configs/augmentation/robotwin_conservative.yaml}"
         --dataset.dist_loading="${DIST_LOADING:-true}"
         --output_dir="${OUTPUT_DIR:-outputs/wsa1_5_robotwin/$(date +%Y_%m_%d_%H_%M_%S)}"

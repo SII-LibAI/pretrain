@@ -65,6 +65,9 @@ class DatasetSchema:
     action_layout: list[dict[str, Any]] = field(default_factory=list)
     unified_action_reorder: Optional[list[list[int]]] = None
     unified_state_reorder: Optional[list[list[int]]] = None
+    unified_feature_mapping: dict[str, list[str]] = field(default_factory=dict)
+    unified_action_mask_spec: Optional[list[int]] = None
+    unified_action_mode: Optional[str] = None
     embodiment_name: str = ""
     description: str = ""
     base_schema: Optional[str] = None  # For configuration inheritance
@@ -96,8 +99,15 @@ class DatasetSchema:
             raise ValueError(f"Unknown action space: {action_space}")
         if self.unified_action_reorder is None or self.unified_state_reorder is None:
             raise ValueError(f"Schema {self.robot_type!r} has no unified72 state/action mapping")
-        return replace(self, action_reorder=self.unified_action_reorder,
-                       state_reorder=self.unified_state_reorder)
+        return replace(
+            self,
+            action_reorder=self.unified_action_reorder,
+            state_reorder=self.unified_state_reorder,
+            feature_mapping=self.unified_feature_mapping or self.feature_mapping,
+            action_mask_spec=(self.unified_action_mask_spec if self.unified_action_mask_spec is not None
+                              else self.action_mask_spec),
+            action_mode=self.unified_action_mode or self.action_mode,
+        )
     
     def resolve(self, registry: SchemaRegistry = None) -> DatasetSchema:
         """
@@ -150,6 +160,9 @@ class DatasetSchema:
             action_layout=self.action_layout or parent.action_layout,
             unified_action_reorder=self.unified_action_reorder or parent.unified_action_reorder,
             unified_state_reorder=self.unified_state_reorder or parent.unified_state_reorder,
+            unified_feature_mapping=self.unified_feature_mapping or parent.unified_feature_mapping,
+            unified_action_mask_spec=self.unified_action_mask_spec or parent.unified_action_mask_spec,
+            unified_action_mode=self.unified_action_mode or parent.unified_action_mode,
             embodiment_name=self.embodiment_name or parent.embodiment_name,
             description=self.description or parent.description,
             base_schema=None,  # Already resolved, no longer needed
@@ -195,6 +208,9 @@ class DatasetSchema:
             action_layout=config.get("action_layout", []),
             unified_action_reorder=config.get("unified_action_reorder"),
             unified_state_reorder=config.get("unified_state_reorder"),
+            unified_feature_mapping=config.get("unified_feature_mapping", {}),
+            unified_action_mask_spec=config.get("unified_action_mask_spec"),
+            unified_action_mode=config.get("unified_action_mode"),
             embodiment_name=config.get("embodiment_name", ""),
             description=config.get("description", ""),
             base_schema=config.get("base_schema"),
@@ -223,7 +239,8 @@ class DatasetSchema:
             result["action_dim"] = self.action_dim
         if self.action_layout:
             result["action_layout"] = self.action_layout
-        for name in ("unified_action_reorder", "unified_state_reorder", "embodiment_name"):
+        for name in ("unified_action_reorder", "unified_state_reorder", "unified_feature_mapping",
+                     "unified_action_mask_spec", "unified_action_mode", "embodiment_name"):
             if getattr(self, name):
                 result[name] = getattr(self, name)
         if self.description:

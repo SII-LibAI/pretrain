@@ -44,7 +44,7 @@ def main():
     if args.external_stats_path is not None or not saved_stats.is_file():
         data_cfg = SimpleNamespace(use_imagenet_stats=False, use_external_stats=True,
                                    external_stats_path=args.external_stats_path, action_mode=cfg.action_mode)
-        _apply_dataset_stats_overrides(SimpleNamespace(dataset=data_cfg), SimpleNamespace(meta=meta))
+        _apply_dataset_stats_overrides(SimpleNamespace(dataset=data_cfg, policy=cfg), SimpleNamespace(meta=meta))
     codec = ActionCodec(meta, cfg)
     inputs = torch.load(args.input, map_location="cpu", weights_only=True)
     tasks, raw_state = inputs["task"], inputs["raw_state"]

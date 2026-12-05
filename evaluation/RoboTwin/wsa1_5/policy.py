@@ -1,4 +1,4 @@
-"""WSA1.5 adapter for RoboTwin's 14D ALOHA joint control interface."""
+"""WSA1.5 adapter for RoboTwin ALOHA joint and end-effector control."""
 from collections import deque
 import json
 import logging
@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from lerobot.configs.policies import PreTrainedConfig
+from lerobot.dataset_schemas import get_schema
 from lerobot.policies.wsa1_5.configuration_wsa1_5 import WSA1_5Config
 from lerobot.policies.wsa1_5.dataset_wsa1_5 import ActionCodec, action_prompt, compose_rgb_views
 from lerobot.policies.wsa1_5.initialization import load_report, read_checkpoint
@@ -19,7 +20,14 @@ from lerobot.policies.wsa1_5.utils.temporal import ObservationHistory
 
 CAMERAS = {"observation.images.cam_high": "head_camera",
            "observation.images.cam_left_wrist": "left_camera",
-           "observation.images.cam_right_wrist": "right_camera"}
+           "observation.images.cam_right_wrist": "right_camera",
+           "observation.images.head_camera": "head_camera",
+           "observation.images.left_camera": "left_camera",
+           "observation.images.right_camera": "right_camera"}
+
+JOINT_STATE, EEF_STATE = "observation.state", "observation.state.endpose"
+JOINT_ACTION, EEF_ACTION = "action", "observation.action.endpose"
+CONTROL_KEYS = {"joint": (JOINT_STATE, JOINT_ACTION, 14), "eef": (EEF_STATE, EEF_ACTION, 16)}
 
 
 def load_codec(checkpoint, config, robot_type, stats_path=None):
@@ -27,13 +35,26 @@ def load_codec(checkpoint, config, robot_type, stats_path=None):
     stats = json.loads(path.read_text(encoding="utf-8"))
     if robot_type in stats:
         stats = stats[robot_type]
-    features = {key: {"shape": [len(value["mean"])]} for key, value in stats.items() if "mean" in value}
-    codec = ActionCodec(SimpleNamespace(robot_type=robot_type, features=features, stats=stats), config)
-    if (codec.control_mode != "joint" or codec.state_keys != ["observation.state"]
-            or codec.action_keys != ["action"] or not codec.has_action
-            or features["observation.state"]["shape"] != [14] or features["action"]["shape"] != [14]):
-        raise ValueError("WSA RoboTwin evaluation requires the aloha joint schema and 14D observation.state/action stats")
-    return codec
+    schema = get_schema(robot_type).for_action_space(config.action_space)
+    features = {}
+    for state, action, dim in CONTROL_KEYS.values():
+        if action not in schema.get_action_keys():
+            continue
+        for key in (state, action):
+            if len(stats.get(key, {}).get("mean", ())) != dim:
+                raise ValueError(f"{path}: WSA RoboTwin evaluation requires {dim}D statistics for {key}")
+            features[key] = {"shape": [dim]}
+    if set(features) != set(schema.get_state_keys() + schema.get_action_keys()):
+        raise ValueError(f"Unsupported RoboTwin schema {robot_type!r}")
+    return ActionCodec(SimpleNamespace(robot_type=robot_type, features=features, stats=stats), config, schema=schema)
+
+
+def select_control(codec, requested):
+    available = [name for name, (_, key, _) in CONTROL_KEYS.items() if key in codec.action_keys]
+    control = available[0] if requested == "auto" and available else requested
+    if control not in available:
+        raise ValueError(f"RoboTwin control {requested!r} is unavailable for this checkpoint. Available: {available}")
+    return control
 
 
 def build_observation(observation, codec, view_keys, config):
@@ -53,44 +74,68 @@ def build_observation(observation, codec, view_keys, config):
     if not any(flags):
         raise ValueError("RoboTwin observation has no valid RGB camera")
     canvas, valid = compose_rgb_views(views, torch.tensor(flags), config.rgb_height, config.rgb_width)
-    state = np.asarray(observation["joint_action"]["vector"], dtype=np.float32)
-    if state.shape != (14,):
-        raise ValueError("RoboTwin joint state must be left joints(6)/gripper/right joints(6)/gripper")
-    raw_state = {"observation.state": torch.from_numpy(state.copy())}
+    raw_state = {}
+    if JOINT_STATE in codec.state_keys:
+        state = np.asarray(observation["joint_action"]["vector"], dtype=np.float32)
+        if state.shape != (14,):
+            raise ValueError("RoboTwin joint state must be left joints(6)/gripper/right joints(6)/gripper")
+        raw_state[JOINT_STATE] = torch.from_numpy(state.copy())
+    if EEF_STATE in codec.state_keys:
+        endpose = observation["endpose"]
+        left = np.asarray(endpose["left_endpose"], dtype=np.float32)
+        right = np.asarray(endpose["right_endpose"], dtype=np.float32)
+        if left.shape != (7,) or right.shape != (7,):
+            raise ValueError("RoboTwin endpose must contain a 7D xyz+wxyz pose for each arm")
+        state = np.concatenate((left, [endpose["left_gripper"]], right, [endpose["right_gripper"]]))
+        raw_state[EEF_STATE] = torch.as_tensor(state, dtype=torch.float32)
     encoded = codec.encode(raw_state)
     batch = {"observed_rgb": canvas * 2 - 1, "observed_valid": valid, "state": encoded["state"][None]}
     return batch, {key: value[None] for key, value in raw_state.items()}, canvas[0]
 
 
-def prepare_action(action, codec):
+def prepare_action(action, codec, control="auto"):
     """Undo schema padding/reorder after ActionCodec returns absolute physical targets."""
     action = np.asarray(action, dtype=np.float32).copy()
     if action.shape != (codec.config.action_dim,) or not np.isfinite(action).all():
         raise ValueError("WSA action must be a finite vector matching checkpoint action_dim")
-    if codec.schema.action_reorder is not None:
-        native = np.zeros(14, dtype=np.float32)
-        covered = np.zeros(14, dtype=bool)
-        for lo, hi, start, end in codec.schema.action_reorder:
-            if covered[lo:hi].any():
-                raise ValueError("Cannot invert overlapping schema action source slices")
-            native[lo:hi] = action[start:end]
-            covered[lo:hi] = True
-        if not covered.all():
-            raise ValueError("Schema action reorder must cover all 14 RoboTwin joint coordinates")
-        action = native
-    if action.shape != (14,):
-        raise ValueError("RoboTwin qpos action must have 14 coordinates after schema inverse reorder")
-    action[[6, 13]] = np.clip(action[[6, 13]], 0, 1)
-    return action
+    control = select_control(codec, control)
+    _, key, dim = CONTROL_KEYS[control]
+    offsets = dict(zip(codec.action_keys, np.cumsum([0, *codec.action_sizes[:-1]]), strict=True))
+    native = np.empty(sum(codec.action_sizes), dtype=np.float32)
+    covered = np.zeros(native.shape, dtype=bool)
+    mapping = codec.schema.action_reorder
+    if mapping is None:
+        mapping = [(0, len(native), 0, len(action))]
+    for lo, hi, start, end in mapping:
+        if covered[lo:hi].any():
+            raise ValueError("Cannot invert overlapping schema action source slices")
+        native[lo:hi] = action[start:end]
+        covered[lo:hi] = True
+    grippers = [6, 13] if control == "joint" else [7, 15]
+    selection = offsets[key] + np.arange(dim)
+    if control == "eef" and JOINT_ACTION in offsets:
+        # unified72 的末端控制使用与关节控制相同的夹爪目标。
+        selection[grippers] = offsets[JOINT_ACTION] + np.array([6, 13])
+    if not covered[selection].all():
+        raise ValueError(f"Schema action reorder does not cover all RoboTwin {control} coordinates")
+    result = native[selection]
+    result[grippers] = np.clip(result[grippers], 0, 1)
+    if control == "eef":
+        for quaternion in (result[3:7], result[11:15]):
+            norm = np.linalg.norm(quaternion.astype(np.float64))
+            if norm <= 1e-6:
+                raise ValueError("RoboTwin EEF action contains a degenerate quaternion")
+            quaternion[:] = quaternion / norm
+    return result
 
 
 class WSA1_5Agent:
-    action_type = "qpos"
-
     def __init__(self, policy, codec, *, view_keys=None, infer_horizon=None, text_cache=None,
-                 text_encoder_path=None, tokenizer_path=None, text_device="cpu"):
+                 text_encoder_path=None, tokenizer_path=None, text_device="cpu", control="auto"):
         self.policy, self.codec, self.config = policy, codec, policy.config
         cfg = self.config
+        self.control = select_control(codec, control)
+        self.action_type = "qpos" if self.control == "joint" else "ee"
         if cfg.action_frame_stride != 1:
             raise ValueError("RoboTwin dense control requires checkpoint action_frame_stride=1")
         self.horizon = infer_horizon or cfg.action_chunk_size
@@ -118,6 +163,8 @@ class WSA1_5Agent:
             raise ValueError("WSA RoboTwin evaluation requires a WSA1.5 Action checkpoint")
         if args.action_mode not in (None, "auto", cfg.action_mode):
             raise ValueError("action_mode must match the saved checkpoint; use auto")
+        if getattr(args, "action_space", "auto") not in ("auto", cfg.action_space):
+            raise ValueError("action_space must match the saved checkpoint; use auto")
         if args.dtype not in (None, "auto", cfg.dtype):
             raise ValueError("dtype must match the saved checkpoint; use auto")
         if args.action_sampler_steps is not None:
@@ -128,6 +175,7 @@ class WSA1_5Agent:
         if args.tokenizer_path:
             cfg.tokenizer_path = str(args.tokenizer_path)
         codec = load_codec(args.ckpt_path, cfg, args.robot_type, args.stats_path)
+        control = select_control(codec, getattr(args, "control", "auto"))
         view_keys = None
         training_path = args.ckpt_path / "train_config.json"
         if training_path.is_file():
@@ -138,12 +186,12 @@ class WSA1_5Agent:
             if data_cfg.get("use_subtask"):
                 logging.warning("RoboTwin evaluation uses the original task instruction; no ground-truth subtask/endpoint is supplied")
         policy = WSA1_5_Policy.from_pretrained(args.ckpt_path, config=cfg)
-        logging.info("[WSA eval] action_mode=%s dtype=%s history=%sx%s encoding=%s chunk=%s action_sampler_steps=%s",
-                     cfg.action_mode, cfg.dtype, cfg.num_history_frame, cfg.history_frame_stride,
+        logging.info("[WSA eval] action_space=%s control=%s action_mode=%s dtype=%s history=%sx%s encoding=%s chunk=%s action_sampler_steps=%s",
+                     cfg.action_space, control, cfg.action_mode, cfg.dtype, cfg.num_history_frame, cfg.history_frame_stride,
                      cfg.sparse_frame_encoding, cfg.action_chunk_size, cfg.action_sampler_steps)
         return cls(policy, codec, view_keys=view_keys, infer_horizon=args.infer_horizon,
                    text_cache=args.text_cache, text_encoder_path=args.text_encoder_path,
-                   tokenizer_path=args.tokenizer_path, text_device=args.text_device)
+                   tokenizer_path=args.tokenizer_path, text_device=args.text_device, control=control)
 
     def reset(self, seed):
         self.policy.reset()
@@ -199,7 +247,8 @@ class WSA1_5Agent:
                 seed=self.seed + self.replans)
             if actions.shape != (1, self.config.action_chunk_size, self.config.action_dim):
                 raise ValueError("WSA prediction must be [1,action_chunk_size,checkpoint action_dim]")
-            self.actions.extend(prepare_action(value, self.codec) for value in actions[0, :self.horizon].float().cpu().numpy())
+            self.actions.extend(prepare_action(value, self.codec, self.control)
+                                for value in actions[0, :self.horizon].float().cpu().numpy())
             self.replans += 1
         image = (canvas.clamp(0, 1) * 255).to(torch.uint8).permute(1, 2, 0).numpy()
         return self.actions.popleft(), image

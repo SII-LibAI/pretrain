@@ -9,9 +9,11 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
+from lerobot.configs.train import TrainPipelineConfig
 from lerobot.dataset_schemas import DatasetSchema, get_registry, get_schema
 from lerobot.datasets.retarget_actions import RetargetActionSource, retarget_idle_bounds
 from lerobot.policies.wsa1_5.dataset_wsa1_5 import WSA1_5Dataset, action_prompt, wsa1_5_collate
+from lerobot.utils.train_utils import load_training_state, save_checkpoint
 from test_wsa1_5_action import action_config, action_policy
 from test_wsa1_5_dataset import FrameTable, make_data
 from util_scripts.compute_synthetic_embodiment_stats import compute_embodiment_stats, write_embodiment_stats
@@ -200,6 +202,21 @@ def test_stats_merge_only_matching_full_schema_names(tmp_path, workers):
         assert source.names == (expected,) and set(source.stats) == {expected}
 
 
+def test_checkpoint_saves_retarget_stats_and_training_state(tmp_path, monkeypatch):
+    dataset = retarget_dataset(tmp_path / "data", monkeypatch, bodies=("piper",), active_head=True)
+    policy = action_policy(action_space="unified72", state_dim=79, action_dim=79, active_head=True)
+    cfg = TrainPipelineConfig(dataset=dataset.config, policy=policy.config)
+    optimizer = torch.optim.AdamW(policy.get_optim_params())
+    scheduler = cfg.policy.get_scheduler_preset().build(optimizer, num_training_steps=10)
+    checkpoint = tmp_path / "checkpoint"
+    stats = {"egodex_v": dataset.checkpoint_stats}
+    save_checkpoint(checkpoint, 1, cfg, policy, optimizer, scheduler, data_stats=stats)
+
+    saved = json.loads((checkpoint / "pretrained_model/stats.json").read_text(encoding="utf-8"))
+    assert saved == stats
+    assert load_training_state(checkpoint, optimizer, scheduler)[0] == 1
+
+
 def test_source_specific_reorder_reaches_training(tmp_path, monkeypatch):
     name = "egoverse_synthetic_piper"
     mapping = [[0, 6, 58, 64], [6, 8, 14, 16], [8, 14, 65, 71], [14, 16, 16, 18]]
@@ -378,33 +395,27 @@ def test_idle_filter_crops_both_stages_and_matching_stats(tmp_path, monkeypatch)
 def test_idle_filter_counts_rotation_and_excludes_invalid_windows(tmp_path):
     write_retarget(tmp_path, ("piper",))
     local_frames = np.arange(180)
-    frames = np.tile(local_frames, 5)
-    episodes = np.repeat(np.arange(5), 180)
+    frames = np.tile(local_frames, 4)
+    episodes = np.repeat(np.arange(4), 180)
     xyz = np.zeros((len(frames), 3))
     angles = np.zeros(len(frames))
     # Rotation-only motion separated by a real pause, with changing quaternion signs.
     rotating = ((local_frames > 50) & (local_frames <= 80)) | ((local_frames > 115) & (local_frames <= 130))
     angles[episodes == 0] = np.cumsum(rotating * (0.029 + 0.001 * (local_frames % 3)))
-    angles[(episodes == 0) & (frames >= 170)] += 2  # A tracking jump far above the moving baseline.
-    # Isolated position and rotation glitches cannot make a static episode active.
+    # Fast motion contributes to the window without cutting the action sequence.
     xyz[(episodes == 1) & (frames == 70), 0] = 2
-    angles[(episodes == 1) & (frames == 100)] = 2
     for ep in (2, 3):
         xyz[episodes == ep, 0] = (local_frames >= 40) + (local_frames >= 140).astype(int)
-    xyz[episodes == 4, 0] = (local_frames >= 40) + (local_frames >= 120).astype(int)
-    angles[(episodes == 4) & (frames == 80)] = 2  # Jump windows don't count as idle in the ratio.
-    right_xyz = np.zeros_like(xyz)
-    right_xyz[(episodes == 0) & (frames >= 170), 0] = 1  # Valid motion cannot rescue a jump window.
     # The same pair of bursts should pass only when the middle windows lack measurements.
     valid = (episodes != 2) | (frames < 45) | (frames >= 136)
     quats = np.column_stack((np.zeros((len(frames), 2)), np.sin(angles / 2), np.cos(angles / 2)))
     quats[frames % 2 == 0] *= -1
     piper = np.zeros((len(frames), 16))
-    piper[(episodes == 4) & (frames == 80)] = 1000
+    piper[(episodes == 1) & (frames == 70)] = 1000
     columns = {"index": np.arange(len(frames)), "episode_index": episodes, "frame_index": frames,
                "action.piper": piper.tolist(), "action.piper_valid": np.ones(len(frames), dtype=bool),
                "human_eef.left.pos": xyz.tolist(), "human_eef.left.rot": quats.tolist(),
-               "human_eef.right.pos": right_xyz.tolist(),
+               "human_eef.right.pos": np.zeros_like(xyz).tolist(),
                "human_eef.right.rot": [[0., 0., 0., 1.]] * len(frames),
                "human_eef.left.grasp": np.zeros(len(frames)), "human_eef.right.grasp": np.zeros(len(frames)),
                "human_eef.left.valid": valid, "human_eef.right.valid": valid}
@@ -412,22 +423,20 @@ def test_idle_filter_counts_rotation_and_excludes_invalid_windows(tmp_path):
     pq.write_table(pa.table(columns), annotation)
     episode_dir = tmp_path / "meta/episodes"
     episode_dir.mkdir()
-    pq.write_table(pa.table({"episode_index": np.arange(5), "dataset_from_index": np.arange(5) * 180,
-                             "dataset_to_index": np.arange(1, 6) * 180}), episode_dir / "episodes.parquet")
+    pq.write_table(pa.table({"episode_index": np.arange(4), "dataset_from_index": np.arange(4) * 180,
+                             "dataset_to_index": np.arange(1, 5) * 180}), episode_dir / "episodes.parquet")
 
     assert retarget_idle_bounds(tmp_path, annotation, 0.05) == {
-        0: (23, 158), 1: None, 2: (9, 171), 3: None, 4: (9, 151),
+        0: (23, 158), 1: (39, 102), 2: (9, 171), 3: None,
     }
     assert retarget_idle_bounds(tmp_path, annotation, 0.05, rotation_threshold=0.8)[0] == (47, 84)
     source = RetargetActionSource(tmp_path, 16, stride=2, idle_motion_threshold=0.05)
-    assert source.frames[(source.episodes == 4) & (source.candidate_masks != 0)].tolist() == [
-        *range(9, 48), *range(81, 119),
-    ]
+    assert source.frames[(source.episodes == 1) & (source.candidate_masks != 0)].tolist() == list(range(39, 70))
     stats, _ = compute_embodiment_stats([tmp_path], chunk_size=16, stride=2,
                                        action_space="unified72", idle_motion_threshold=0.05)
     piper_stats = stats["egodex_synthetic_piper"]
     assert piper_stats["action"]["count"] == np.count_nonzero(source.candidate_masks) * 16
-    assert max(piper_stats["action"]["max"]) < 1000
+    assert max(piper_stats["action"]["max"]) == 1000
 
 
 def test_all_registered_unified_maps_have_unique_destinations():

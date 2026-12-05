@@ -13,6 +13,7 @@ from lerobot.policies.wsa1_5.modeling_wsa1_5 import WSA1_5_Policy
 from lerobot.policies.wsa1_5.utils.temporal import TemporalLayout
 from lerobot.policies.wsa1_5.vendor.helpers.state_dict_converters import wan_video_dit_state_dict_converter
 from lerobot.policies.wsa1_5.vendor.scheduler import WanContinuousFlowMatchScheduler
+from test_wsa1_5_action import action_config
 from test_wsa1_5_dataset import make_data
 from test_wsa1_5_experts import small_flow
 from test_wsa1_5_policy_contract import small_config, small_policy
@@ -192,3 +193,23 @@ def test_wsa_scheduler_does_not_rescale_short_runs(ratio):
     assert scheduler.lr_lambdas[0](2000) == pytest.approx(1)
     assert scheduler.lr_lambdas[0](600000) == pytest.approx(ratio)
     assert scheduler.lr_lambdas[0](700000) == pytest.approx(ratio)
+
+
+def test_action_decay_ratio_overrides_only_action_and_inherits_timing():
+    config = action_config(scheduler_warmup_steps=4, scheduler_decay_steps=20, scheduler_decay_lr_ratio=0.1,
+                           action_scheduler_decay_lr_ratio=0.0)
+    optimizer = torch.optim.SGD([
+        {"params": [torch.nn.Parameter(torch.ones(1))], "name": name, "lr": lr}
+        for name, lr in (("rgb", config.rgb_lr), ("action", config.action_lr))
+    ])
+    scheduler = config.get_scheduler_preset().build(optimizer, num_training_steps=20)
+    rgb, action = scheduler.lr_lambdas
+    assert rgb(0) == action(0) == pytest.approx(0.25)
+    assert rgb(4) == action(4) == pytest.approx(1.0)
+    assert rgb(12) == pytest.approx(0.55)
+    assert action(12) == pytest.approx(0.5)
+    assert rgb(20) == pytest.approx(0.1)
+    assert action(20) == pytest.approx(0.0)
+
+    with pytest.raises(ValueError, match="Action scheduler"):
+        action_config(scheduler_warmup_steps=4, action_scheduler_decay_steps=4)

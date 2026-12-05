@@ -88,11 +88,9 @@ norm_stats/midtrain_delta_h32_s1/egoverse_synthetic_piper/stats.json
 
 头部统计单独保存到 `retarget_stats_dir/<数据源前缀>head_eef/stats.json`，同一数据源的各本体共用。缺少该列的数据仍可参与中训练，末尾 7 维补零并屏蔽。头部标签为空、非有限，或 `action.head_eef_valid` 为 false 时也会屏蔽对应监督。已有 72 维 Action checkpoint 和 79 维布局不同，首次开启时可从 Stage-1 世界模型初始化。
 
-Stage-1 预训练与 Stage-2 中训练都可设置 `IDLE_MOTION_THRESHOLD=0.01` 开启静止过滤。若位置以米表示，`0.01` 代表 1 厘米。旋转阈值通过 `IDLE_ROTATION_THRESHOLD` 单独设置，单位 rad/s，默认 `0.1`。没有设置位移阈值时，整个过滤关闭。沿 episode 每次滑动一帧，取连续 32 帧。任一只手的有效 XYZ 包围盒对角线超过位移阈值，或有效的平均旋转速度超过旋转阈值，即视为活跃。任一只手的平移或旋转触发跳变检测（`Median + 6 × MAD`）时，整个窗口无效，不参与活跃判定或计数。
+Stage-1 预训练与 Stage-2 中训练都可设置 `IDLE_MOTION_THRESHOLD=0.01` 开启静止过滤。若位置以米表示，`0.01` 代表 1 厘米。旋转阈值通过 `IDLE_ROTATION_THRESHOLD` 单独设置，单位 rad/s，默认 `0.1`。没有设置位移阈值时，整个过滤关闭。沿 episode 每次滑动一帧，取连续 32 帧。任一只手的有效 XYZ 包围盒对角线超过位移阈值，或有效的平均旋转速度超过旋转阈值，即视为活跃。至少有一个平移或旋转信号在 32 帧内均有效时，该窗口才计入有效窗口数。
 
 保留从首个活跃窗口的首帧到末个活跃窗口的末帧，视觉取帧保持连续。裁剪区间内，活跃窗口数除以有效窗口数低于 70% 时，该 episode 不参与训练。没有腕部标注的数据沿用原有采样。
-
-对重定向动作，如果某一帧前后都检测到跳变，且两侧姿态接近，就在采样索引中排除这一帧。动作 chunk 不能跨过它，即使 stride 恰好跳过它也一样。只有单向跳变时仍只影响 Idle Filtering，因为无法判断具体哪帧有错。原始标注和视频不改动；中训练会少采相应的起点，保留下来的样本仍沿原时间轴取 RGB 和 motion。
 
 Stage-2 归一化命令同步添加 `--idle-motion-threshold 0.01`。若训练设置了 `IDLE_ROTATION_THRESHOLD=0.2`，计算统计时也要加 `--idle-rotation-threshold 0.2`。把统计保存到对应的 `RETARGET_STATS_DIR`。加载时会核对过滤规则，改变阈值后需重算启用过滤的统计。Stage-1 使用相同的裁剪边界，无需生成动作统计。
 
@@ -141,6 +139,8 @@ bash launch/wsa_1_5_midtrain.sh
 ```
 
 可用 `TEXT_ENCODER_PATH`、`TOKENIZER_PATH` 分别覆盖文本模型路径。统一72、Action 开启和在线 UMT5 在该脚本中明确设置；原有 configuration 的默认值保持不变。
+
+中训练和 RoboTwin 后训练启动脚本支持为 Action 单独设置 `ACTION_SCHEDULER_WARMUP_STEPS`、`ACTION_SCHEDULER_DECAY_STEPS` 和 `ACTION_SCHEDULER_DECAY_LR_RATIO`。各项未设置时继承同名的公共 `SCHEDULER_*` 参数。例如只设 `ACTION_SCHEDULER_DECAY_LR_RATIO=0.01`，Action 会在公共 decay 步数降到 `ACTION_LR` 的 1%，其他专家仍使用公共比例。Decay 步数从训练开始计数，包含 warmup。用 `RESUME_CONFIG` 续训时沿用保存的调度配置。
 
 省略 `DATASET_REPO_ID` 时会在 `DATA_ROOT` 下寻找含 `meta/info.json` 和 `videos/` 的 LeRobot 根目录；混合训练建议显式列出数据源，避免纳入无关数据。源之间的采样沿用现有 dataset 权重逻辑，可传 `WEIGHT_RULES_PATH`。本体采样仍是每窗口随机一个。
 

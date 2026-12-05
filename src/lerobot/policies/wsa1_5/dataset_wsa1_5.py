@@ -136,9 +136,10 @@ def load_sidecar_annotations(path):
 
 def control_mode(schema):
     # The current registry names control space `action_mode`, not abs/delta.
-    modes = {"joint": "joint", "end_effector": "endpose_effector", "endpose_effector": "endpose_effector"}
+    modes = {"joint": "joint", "end_effector": "endpose_effector", "endpose_effector": "endpose_effector",
+             "joint_and_endpose_effector": "joint_and_endpose_effector"}
     if schema.action_mode not in modes:
-        raise ValueError(f"Schema {schema.robot_type} requires control mode joint or endpose_effector")
+        raise ValueError(f"Unsupported control mode {schema.action_mode!r} for schema {schema.robot_type}")
     return modes[schema.action_mode]
 
 
@@ -150,7 +151,7 @@ def action_prompt(task, mode, action_mode, *, annotation=None, subtask=None, emb
 
 
 def _action_condition(text, mode, action_mode, embodiment=None):
-    if mode not in {"joint", "endpose_effector"} or action_mode not in {"abs", "delta"}:
+    if mode not in {"joint", "endpose_effector", "joint_and_endpose_effector"} or action_mode not in {"abs", "delta"}:
         raise ValueError("Invalid control/action mode")
     if embodiment is not None:
         if not isinstance(embodiment, str) or not embodiment.strip():
@@ -189,6 +190,8 @@ class ActionCodec:
             raise ValueError(f"Partial action schema for {meta.robot_type}: {self.action_keys}")
         self.has_action = all(present)
         self.has_state = all(key in meta.features for key in self.state_keys)
+        if self.schema.robot_type == "robotwin" and not (self.has_action and self.has_state):
+            raise ValueError(f"RoboTwin {config.action_space} requires {self.state_keys + self.action_keys}")
         if self.has_action and not self.has_state:
             raise ValueError("Action supervision requires the current state features declared by the schema")
         self.stats = {}
@@ -199,6 +202,8 @@ class ActionCodec:
             dim = meta.features[key]["shape"]
             if len(dim) != 1:
                 raise ValueError(f"State/action source {key} must be a vector feature")
+            if self.schema.robot_type == "robotwin" and dim[0] != (16 if key.endswith(".endpose") else 14):
+                raise ValueError(f"Invalid RoboTwin feature size for {key}: {dim}")
             entry = {name: np.asarray(stats[key][name], dtype=np.float32) for name in ["mean", "std"]}
             if (any(value.shape != tuple(dim) or not np.isfinite(value).all() for value in entry.values())
                     or (entry["std"] < 0).any()):

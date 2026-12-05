@@ -85,6 +85,9 @@ def parse_args():
     parser.add_argument("--instruction-type", default="unseen")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--action-mode", choices=("auto", "abs", "delta"), default="auto")
+    parser.add_argument("--action-space", choices=("auto", "legacy", "unified72"), default="auto")
+    parser.add_argument("--control", choices=("auto", "eef", "joint"), default="auto",
+                        help="RoboTwin execution interface; auto selects EEF for legacy robotwin, joint for unified72.")
     parser.add_argument("--dtype", choices=("auto", "float32", "bfloat16", "float16"), default="auto")
     parser.add_argument("--num-episodes", type=int, default=100)
     parser.add_argument("--fps", type=int, default=30)
@@ -92,7 +95,7 @@ def parse_args():
     parser.add_argument("--action-sampler-steps", type=int, default=None,
                         help="Positive denoising step count; defaults to the checkpoint action_sampler_steps")
     parser.add_argument("--log-level", default="INFO")
-    parser.add_argument("--robot-type", default="aloha")
+    parser.add_argument("--robot-type", default="robotwin")
     parser.add_argument("--stats-path", type=Path, help="Optional training stats; defaults to checkpoint stats.json")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--text-cache", type=Path)
@@ -207,7 +210,7 @@ def infer_once(args):
     configs_path, unstable_error, generate_episode_descriptions = require_robotwin()
     task_name = TASK_NAMES[args.task_idx]
     task_args = build_task_args(args.task_config, task_name, configs_path)
-    task_args.setdefault("data_type", {}).update(rgb=True, qpos=True)
+    task_args.setdefault("data_type", {}).update(rgb=True, qpos=True, endpose=True)
     task_env = make_env(task_name)
     agent = WSA1_5Agent.from_checkpoint(args)
     run_episodes(args, task_env, task_args, unstable_error, generate_episode_descriptions,

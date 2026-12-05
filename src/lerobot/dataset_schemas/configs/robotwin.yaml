@@ -1,0 +1,32 @@
+# RoboTwin Clean 的双臂 ALOHA。数据集 meta/info.json 的 robot_type 为 robotwin。
+robot_type: robotwin
+embodiment_name: aloha
+description: "RoboTwin ALOHA 双臂末端与关节控制"
+
+# Legacy 直接使用原始 16 维末端向量：左臂 (xyz, wxyz, 夹爪)，右臂同序。
+# delta 模式对位置做差，四元数和夹爪保留绝对值。
+action_mode: end_effector
+action_mask_spec: [3, -5, 3, -5]
+feature_mapping:
+  observation.state: [observation.state.endpose]
+  action: [observation.action.endpose]
+
+# unified72 先拼接 EEF16 和 joint14。关节角做差，每侧的夹爪共用一个槽位，取关节向量里的值。
+unified_action_mode: joint_and_endpose_effector
+unified_action_mask_spec: [3, -5, 3, -5, 6, -1, 6, -1]
+unified_feature_mapping:
+  observation.state: [observation.state.endpose, observation.state]
+  action: [observation.action.endpose, action]
+unified_action_reorder: &unified_robotwin
+  - [0, 7, 0, 7]        # 左臂末端位置与四元数
+  - [8, 15, 7, 14]      # 右臂末端位置与四元数
+  - [22, 23, 14, 15]    # 左夹爪
+  - [29, 30, 16, 17]    # 右夹爪
+  - [16, 22, 58, 64]    # 左臂 6 个关节角
+  - [23, 29, 65, 71]    # 右臂 6 个关节角
+unified_state_reorder: *unified_robotwin
+
+image_mapping:
+  observation.images.head_camera: observation.images.image0
+  observation.images.left_camera: observation.images.image1
+  observation.images.right_camera: observation.images.image2

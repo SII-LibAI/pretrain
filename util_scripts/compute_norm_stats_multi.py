@@ -55,6 +55,8 @@ def parse_args():
     )
 
     p.add_argument("--stride", type=int, default=1, help="Match policy.action_frame_stride (default: 1).")
+    p.add_argument("--action_space", "--action-space", choices=("legacy", "unified72"), default="legacy",
+                   help="Select native state/action fields and the delta mask used in training.")
     p.add_argument("--output_file", type=Path, default=None, help="Write the exact stats.json path used by training.")
     return p.parse_args()
 
@@ -169,13 +171,14 @@ class RunningStats:
         }
 
 
-def _compute_one_repo(repo_id: str, action_mode: str, chunk_size: int, stride: int = 1) -> dict:
+def _compute_one_repo(repo_id: str, action_mode: str, chunk_size: int, stride: int = 1,
+                      action_space: str = "legacy") -> dict:
     """Worker: compute stats for one repo, return serializable payload."""
     offsets = torch.from_numpy(action_offsets(chunk_size, stride))
     dataset = LeRobotDataset(repo_id)
     robot_type = dataset.meta.robot_type
 
-    schema = get_schema(robot_type)
+    schema = get_schema(robot_type).for_action_space(action_space)
     mask = schema.action_mask
     mapping = schema.feature_mapping
 
@@ -183,6 +186,12 @@ def _compute_one_repo(repo_id: str, action_mode: str, chunk_size: int, stride: i
     for k in dataset.meta.video_keys + dataset.meta.image_keys:
         if k in keys:
             keys.remove(k)
+    if robot_type == "robotwin":
+        keys = schema.get_state_keys() + schema.get_action_keys()
+        for key in keys:
+            expected = 16 if key.endswith(".endpose") else 14
+            if tuple(dataset.meta.features.get(key, {}).get("shape", ())) != (expected,):
+                raise ValueError(f"{repo_id}: expected {key} to have shape [{expected}]")
 
     # Capture schema for consistency checks
     shapes = {k: dataset.meta.features[k]["shape"] for k in keys}
@@ -266,7 +275,7 @@ def compute_norm_stats_multi(cfg):
             tqdm.tqdm(
                 pool.starmap(
                     _compute_one_repo,
-                    [(rid, action_mode, chunk_size, cfg.stride) for rid in repo_ids],
+                    [(rid, action_mode, chunk_size, cfg.stride, cfg.action_space) for rid in repo_ids],
                 ),
                 total=len(repo_ids),
                 desc="Computing per-repo stats",
