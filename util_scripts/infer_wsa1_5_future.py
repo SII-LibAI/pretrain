@@ -2,16 +2,16 @@
 cd /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series
 WAN_MODEL_PATH=/inspire/hdd/global_user/zhangjianing-253108140206/dataset/model/wan
 python util_scripts/infer_wsa1_5_future.py \
-    --checkpoint /inspire/hdd/global_user/zhangjianing-253108140206/pretrain/outputs/wsa1_5_pretrain-robotwin/2026_11_29_09_36_36/checkpoints/005000/pretrained_model \
-    --dataset-root /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/data/RoboTwin/place_dual_shoes/aloha-agilex_clean_50 \
-    --output /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/outputs/future/robotwin_clean/03 \
+    --checkpoint /inspire/hdd/global_user/zhangjianing-253108140206/pretrain/outputs/wsa1_5_robotwin_eef/2026_12_05_07_23_59/checkpoints/004000/pretrained_model \
+    --dataset-root /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/data/RoboTwin-LeRobot-v30-EEF/blocks_ranking_rgb/aloha-agilex_clean_50 \
+    --output /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/outputs/future/robotwin_clean/01 \
     --device cuda \
-    --seed 42 \
+    --seed 442 \
     --omega-checkpoint /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/DATASET/model/vggt-omega/vggt_omega_1b_256_text.pt \
     --text-encoder-path "$WAN_MODEL_PATH/models_t5_umt5-xxl-enc-bf16.pth" \
-    --tokenizer-path "$WAN_MODEL_PATH/google/umt5-xxl"
-    
---with-action --external-stats-path /path/to/robotwin/stats.json    
+    --tokenizer-path "$WAN_MODEL_PATH/google/umt5-xxl" \
+    --with-action \
+    --external-stats-path /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/stats/robotwin/legacy/abs/stats.json  
 """
 """从 LeRobot V3 抽取当前观测和文本，按 checkpoint 配置预测未来 RGB。"""
 import argparse

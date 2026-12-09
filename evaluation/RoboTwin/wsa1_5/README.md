@@ -70,11 +70,22 @@ TEXT_ENCODER_PATH="/inspire/ssd/project/embodied-basic-model/zhangjianing-253108
 TOKENIZER_PATH="/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/DATASET/model/Wan2.2-TI2V-5B/google/umt5-xxl" \
 bash evaluation/RoboTwin/wsa1_5/eval_ngpu.sh
 
+GPUS=0,1 \
+TASK_CONFIG=demo_randomized \
+ACTION_MODE=abs \
+CONTROL=eef \
+PRETRAINED_CKPT=/inspire/hdd/global_user/zhangjianing-253108140206/pretrain/outputs/wsa1_5_robotwin_eef72/2026_12_08_08_50_35/checkpoints/004000/pretrained_model \
+OUTPUT_ROOT="/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/evaluation/RoboTwin/output/eval-72eef" \
+TEXT_ENCODER_PATH="/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/DATASET/model/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-bf16.pth" \
+TOKENIZER_PATH="/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/DATASET/model/Wan2.2-TI2V-5B/google/umt5-xxl" \
+bash evaluation/RoboTwin/wsa1_5/eval_ngpu.sh
+
 GPUS=0,1,2,3 \
 TASK_CONFIG=demo_randomized \
 ACTION_MODE=abs \
-PRETRAINED_CKPT=/inspire/hdd/global_user/zhangjianing-253108140206/pretrain/outputs/wsa1_5_pretrain-robotwin/2026_11_29_09_36_36/checkpoints/005000/pretrained_model \
-OUTPUT_ROOT="/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/evaluation/RoboTwin/output/eval-pretrain3w-5k" \
+CONTROL=eef \
+PRETRAINED_CKPT=/inspire/hdd/global_user/zhangjianing-253108140206/pretrain/outputs/wsa1_5_robotwin_eef72/2026_12_08_08_50_35/checkpoints/004000/pretrained_model \
+OUTPUT_ROOT="/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/evaluation/RoboTwin/output/eval-72eef" \
 TEXT_ENCODER_PATH="/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/DATASET/model/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-bf16.pth" \
 TOKENIZER_PATH="/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/DATASET/model/Wan2.2-TI2V-5B/google/umt5-xxl" \
 bash evaluation/RoboTwin/wsa1_5/eval_ngpu.sh

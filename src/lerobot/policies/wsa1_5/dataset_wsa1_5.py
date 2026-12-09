@@ -546,18 +546,33 @@ class WSA1_5Dataset(Dataset):
         feature = self.meta.features.get(key)
         if not key or feature is None:
             return torch.zeros(len(timestamps), 3, 16, 16), torch.zeros(len(timestamps), dtype=torch.bool)
-        h, w, c = feature["shape"]
+        shape = feature["shape"]
+        names = tuple(feature.get("names") or ())
+        if len(shape) != 3 or any(size <= 0 for size in shape):
+            raise ValueError(f"Expected a positive 3D video shape for {key}, got {shape}")
+        channel_names = {"channel", "channels", "rgb"}
+        if len(names) == 3 and names[0] in channel_names and names[1:] == ("height", "width"):
+            c, h, w = shape
+        elif len(names) == 3 and names[:2] == ("height", "width") and names[2] in channel_names:
+            h, w, c = shape
+        elif shape[0] == 3 and shape[2] != 3:
+            c, h, w = shape
+        elif shape[2] == 3 and shape[0] != 3:
+            h, w, c = shape
+        else:
+            raise ValueError(f"Cannot determine video channel axis for {key}: shape={shape}, names={names}")
         if c != 3:
-            raise ValueError(f"Expected 3-channel video: {key}")
+            raise ValueError(f"Expected 3-channel video for {key}, got {c}: shape={shape}, names={names}")
         entry = self.meta.episodes[ep]
         query_ts = [float(t) + float(entry[f"videos/{key}/from_timestamp"]) for t in timestamps]
         path = self.root / self.meta.get_video_file_path(ep, key)
         try:
             frames = decode_video_frames(path, query_ts, 0.001, self.base.video_backend,
                                          self.config.video_decode_threads)
-            if (frames.shape != (len(timestamps), 3, h, w) or not torch.isfinite(frames).all()
+            expected_shape = (len(timestamps), 3, h, w)
+            if (frames.shape != expected_shape or not torch.isfinite(frames).all()
                     or (frames < 0).any() or (frames > 1).any()):
-                raise ValueError(f"Bad decoded shape/values for {key}: {tuple(frames.shape)}")
+                raise ValueError(f"Bad decoded shape/values for {key}: got {tuple(frames.shape)}, expected {expected_shape}")
             return frames, torch.ones(len(timestamps), dtype=torch.bool)
         except (OSError, RuntimeError, ValueError, AssertionError) as error:
             raise RuntimeError(f"WSA video decode failed: ep={ep} key={key} path={path}") from error
