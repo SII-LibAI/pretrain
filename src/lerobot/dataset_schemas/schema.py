@@ -73,6 +73,7 @@ class DatasetSchema:
     embodiment_name: str = ""
     description: str = ""
     base_schema: Optional[str] = None  # For configuration inheritance
+    feature_dims: dict[str, int] = field(default_factory=dict)
     
     # Class-level cache
     _resolved_cache: ClassVar[dict[str, DatasetSchema]] = {}
@@ -92,6 +93,18 @@ class DatasetSchema:
     def get_action_keys(self) -> list[str]:
         """Get action key list"""
         return self.feature_mapping.get(ACTION, [ACTION])
+
+    def validate_feature_shapes(self, features: dict) -> None:
+        """Validate declared raw vector widths for the selected state/action columns."""
+        for key in self.get_state_keys() + self.get_action_keys():
+            if key not in self.feature_dims:
+                continue
+            if key not in features:
+                raise ValueError(f"{self.robot_type}: missing required feature {key}")
+            expected = (self.feature_dims[key],)
+            actual = tuple(features[key]["shape"])
+            if actual != expected:
+                raise ValueError(f"{self.robot_type}: {key} has shape {actual}, expected {expected}")
 
     def for_action_space(self, action_space: str) -> DatasetSchema:
         """Select the explicit 72D mapping without changing legacy schema consumers."""
@@ -152,6 +165,7 @@ class DatasetSchema:
         return DatasetSchema(
             robot_type=self.robot_type,
             feature_mapping=merged_feature,
+            feature_dims={**parent.feature_dims, **self.feature_dims},
             image_mapping=merged_image,
             action_mask_spec=self.action_mask_spec or parent.action_mask_spec,
             action_reorder=self.action_reorder or parent.action_reorder,
@@ -202,6 +216,7 @@ class DatasetSchema:
         return cls(
             robot_type=config["robot_type"],
             feature_mapping=feature_mapping,
+            feature_dims=config.get("feature_dims", {}),
             image_mapping=image_mapping,
             action_mask_spec=mask_spec,
             action_reorder=action_reorder,
@@ -229,6 +244,8 @@ class DatasetSchema:
         }
         if self.feature_mapping:
             result["feature_mapping"] = self.feature_mapping
+        if self.feature_dims:
+            result["feature_dims"] = self.feature_dims
         if self.image_mapping:
             result["image_mapping"] = self.image_mapping
         if self.action_mask_spec:

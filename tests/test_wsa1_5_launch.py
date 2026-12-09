@@ -103,20 +103,24 @@ def test_robotwin_launcher_selects_action_or_video_adaptation(tmp_path, bash, en
            "PET_NNODES": "1", "PET_NPROC_PER_NODE": "1", "PET_NODE_RANK": "0"}
     for key in ("RESUME_CONFIG", "ENABLE_ACTION"):
         env.pop(key, None)
+    if enable_action is None:
+        env.pop("INIT_CHECKPOINT_PATH")
     if enable_action is not None:
         env["ENABLE_ACTION"] = enable_action
     script = "launch/wsa_1_5_posttrain_robotwin_clean.sh"
-    result = subprocess.run([bash, script], cwd=PROJECT, env=env, capture_output=True,
+    extra_args = ["--policy.attention_mask=video_enhance"] if enable_action == "true" else []
+    result = subprocess.run([bash, script, *extra_args], cwd=PROJECT, env=env, capture_output=True,
                             text=True, encoding="utf-8", check=True)
     command = shlex.split(result.stdout.splitlines()[-1])
     arguments = command[command.index("src/lerobot/scripts/lerobot_train.py") + 1:]
     config = draccus.parse(TrainPipelineConfig, args=["--policy.device=cpu", *arguments])
     expected_action = enable_action != "false"
     assert config.policy.enable_action == expected_action
+    assert config.policy.attention_mask == ("video_enhance" if extra_args else "causual")
     assert config.dataset.use_external_stats == expected_action
     assert not config.dataset.use_subtask
     assert config.policy.max_action_dim == config.policy.max_state_dim == 79
-    assert config.policy.init_checkpoint_path == env["INIT_CHECKPOINT_PATH"]
+    assert config.policy.init_checkpoint_path == env.get("INIT_CHECKPOINT_PATH")
     assert config.dataset.repo_id == clean.as_posix() and not config.resume
     assert config.policy.future_frames == config.dataset.future_frames
     assert config.policy.use_3d_supervision and config.policy.lambda_rgb > 0

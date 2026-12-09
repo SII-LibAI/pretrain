@@ -144,7 +144,7 @@ if (( NODE_COUNT > 1 )); then
                  --main_process_port="${PET_MASTER_PORT:-${MASTER_PORT:-29500}}" --same_network)
 fi
 
-COMMAND=(accelerate launch "${ACCEL_ARGS[@]}" src/lerobot/scripts/lerobot_train.py "${TRAIN_ARGS[@]}")
+COMMAND=(accelerate launch "${ACCEL_ARGS[@]}" src/lerobot/scripts/lerobot_train.py "${TRAIN_ARGS[@]}" "$@")
 if [[ "${WSA_DRY_RUN:-0}" == 1 ]]; then
     cat -- "${TRAIN_CONFIG:-$RESUME_CONFIG}"
     printf '\n'

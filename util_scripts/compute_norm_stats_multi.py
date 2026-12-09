@@ -12,14 +12,14 @@ import numpy as np
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.retarget_actions import action_offsets
 from lerobot.dataset_schemas import get_schema
-from lerobot.utils.constants import OBS_STATE, ACTION, HF_LEROBOT_HOME
+from lerobot.utils.constants import HF_LEROBOT_HOME
 from lerobot.datasets.utils import write_json
 from lerobot.policies.wsa1_5.action_geometry import action_stats_metadata, eef_to_xyzw, transform_action
 
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description="Compute (and aggregate) normalization statistics for LeRobot datasets"
+        description="Compute and aggregate WSA1.5 normalization statistics from LeRobot datasets"
     )
 
     p.add_argument(
@@ -56,7 +56,6 @@ def parse_args():
     )
 
     p.add_argument("--stride", type=int, default=1, help="Match policy.action_frame_stride (default: 1).")
-    p.add_argument("--action-space", choices=("legacy", "unified72"), default="legacy")
     p.add_argument("--output_file", type=Path, default=None, help="Write the exact stats.json path used by training.")
     return p.parse_args()
 
@@ -173,36 +172,33 @@ class RunningStats:
         }
 
 
-def _compute_one_repo(repo_id: str, action_mode: str, chunk_size: int, stride: int = 1, action_space="legacy") -> dict:
+def _compute_one_repo(
+    repo_id: str, action_mode: str, chunk_size: int, stride: int = 1, action_space: str = "unified72"
+) -> dict:
     """Worker: compute stats for one repo, return serializable payload."""
     offsets = torch.from_numpy(action_offsets(chunk_size, stride))
     dataset = LeRobotDataset(repo_id)
-    robot_type = dataset.meta.robot_type
+    meta = dataset.meta
+    robot_type = meta.robot_type
 
     schema = get_schema(robot_type).for_action_space(action_space)
+    schema.validate_feature_shapes(meta.features)
     state_keys, action_keys = schema.get_state_keys(), schema.get_action_keys()
 
-    keys = list(dataset.meta.features.keys())
-    for k in dataset.meta.video_keys + dataset.meta.image_keys:
-        if k in keys:
-            keys.remove(k)
-    if schema.eef_quaternion_order or robot_type == "three_piper_active_perception":
+    if action_space == "unified72" or schema.eef_quaternion_order or robot_type == "three_piper_active_perception":
         keys = state_keys + action_keys
-    if robot_type == "robotwin":
-        for key in keys:
-            expected = 16 if key.endswith(".endpose") else 14
-            if tuple(dataset.meta.features.get(key, {}).get("shape", ())) != (expected,):
-                raise ValueError(f"{repo_id}: expected {key} to have shape [{expected}]")
-
-    # Capture schema for consistency checks
-    shapes = {k: dataset.meta.features[k]["shape"] for k in keys}
+    else:
+        image_keys = set(meta.video_keys + meta.image_keys)
+        keys = [key for key in meta.features if key not in image_keys]
+    extra_keys = set(keys) - set(state_keys) - set(action_keys)
+    shapes = {key: meta.features[key]["shape"] for key in keys}
 
     stats = {k: RunningStats() for k in keys}
     total_frames = 0
     skipped_episodes = 0
 
-    from_ids = np.asarray(dataset.meta.episodes["dataset_from_index"])
-    to_ids = np.asarray(dataset.meta.episodes["dataset_to_index"])
+    from_ids = np.asarray(meta.episodes["dataset_from_index"])
+    to_ids = np.asarray(meta.episodes["dataset_to_index"])
     total_episodes = dataset.num_episodes
 
     for from_idx, to_idx in zip(from_ids, to_ids):
@@ -220,7 +216,7 @@ def _compute_one_repo(repo_id: str, action_mode: str, chunk_size: int, stride: i
         state = eef_to_xyzw(torch.cat(state_data, dim=-1), schema.eef_quaternion_order, schema.eef_quaternion_starts)
         for key, value in zip(state_keys, state.split([part.shape[-1] for part in state_data], -1), strict=True):
             stats[key].update(value)
-        for key in set(keys) - set(state_keys) - set(action_keys):
+        for key in extra_keys:
             stats[key].update(torch.stack(curr_episode[key][:]))
 
         action_data = [torch.stack(curr_episode[k][:]).reshape(ep_len, -1) for k in action_keys]
@@ -253,11 +249,11 @@ def _make_group_name(repo_ids: list[str]) -> str:
     return f"agg_{len(repo_ids)}repos_{h}"
 
 
-def compute_norm_stats_multi(cfg):
+def compute_norm_stats_multi(cfg, *, action_space: str = "unified72"):
     repo_ids = cfg.repo_ids
     action_mode = cfg.action_mode
     chunk_size = cfg.chunk_size
-    action_space = getattr(cfg, "action_space", "legacy")
+    stride = getattr(cfg, "stride", 1)
 
     print(f"---------- aggregate stats for {len(repo_ids)} datasets ----------")
     for rid in repo_ids:
@@ -266,16 +262,9 @@ def compute_norm_stats_multi(cfg):
     # Repo-level parallelism
     ctx = mp.get_context("spawn")
     with ctx.Pool(processes=cfg.num_workers) as pool:
-        results = list(
-            tqdm.tqdm(
-                pool.starmap(
-                    _compute_one_repo,
-                    [(rid, action_mode, chunk_size, getattr(cfg, "stride", 1), action_space) for rid in repo_ids],
-                ),
-                total=len(repo_ids),
-                desc="Computing per-repo stats",
-            )
-        )
+        jobs = [(rid, action_mode, chunk_size, stride, action_space) for rid in repo_ids]
+        repo_stats = pool.starmap(_compute_one_repo, jobs)
+        results = list(tqdm.tqdm(repo_stats, total=len(repo_ids), desc="Computing per-repo stats"))
 
     # Consistency checks
     robot_types = {r["robot_type"] for r in results}
@@ -283,22 +272,18 @@ def compute_norm_stats_multi(cfg):
         raise ValueError(f"repo_ids must share the same robot_type, got: {sorted(robot_types)}")
     robot_type = results[0]["robot_type"]
 
-    # Take the intersection of keys across all repos (preserve order from results[0]).
-    # Keys that only exist in some repos, or whose shapes differ across repos, are dropped
-    # from the aggregated stats with a warning.
-    common_keys = set(results[0]["keys"])
+    # Only combine columns shared by all repos with the same shape.
+    first = results[0]
+    common_keys = set(first["keys"])
     for r in results[1:]:
-        common_keys &= set(r["keys"])
+        common_keys.intersection_update(r["keys"])
 
-    shapes0 = results[0]["shapes"]
     bad_shape_keys = set()
     for r in results[1:]:
-        for k in common_keys:
-            if r["shapes"][k] != shapes0[k]:
-                bad_shape_keys.add(k)
+        bad_shape_keys.update(key for key in common_keys if r["shapes"][key] != first["shapes"][key])
     common_keys -= bad_shape_keys
 
-    keys0 = [k for k in results[0]["keys"] if k in common_keys]
+    merged_keys = [key for key in first["keys"] if key in common_keys]
 
     dropped_keys = {}
     for r in results:
@@ -311,11 +296,11 @@ def compute_norm_stats_multi(cfg):
             print(f"  - {rid}: {ks}")
     if bad_shape_keys:
         print(f"[WARN] Dropped due to shape mismatch across repos: {sorted(bad_shape_keys)}")
-    if not keys0:
+    if not merged_keys:
         raise ValueError("No common feature keys across the provided repos.")
 
     # Merge numeric stats
-    global_stats = {k: RunningStats() for k in keys0}
+    global_stats = {key: RunningStats() for key in merged_keys}
     total_frames = 0
     total_episodes = 0
     skipped_episodes = 0
@@ -324,14 +309,14 @@ def compute_norm_stats_multi(cfg):
         total_frames += r["total_frames"]
         total_episodes += r["total_episodes"]
         skipped_episodes += r["skipped_episodes"]
-        for k in keys0:
-            tmp = RunningStats.from_payload(r["payload"][k])
-            global_stats[k].merge(tmp)
+        for key in merged_keys:
+            global_stats[key].merge(RunningStats.from_payload(r["payload"][key]))
 
-    output_dict = {k: global_stats[k].get_statistics() for k in keys0}
+    output_dict = {key: stats.get_statistics() for key, stats in global_stats.items()}
     schema = get_schema(robot_type).for_action_space(action_space)
+    metadata = action_stats_metadata(schema, action_mode)
     for key in schema.get_action_keys():
-        output_dict[key].update(action_stats_metadata(schema, action_mode))
+        output_dict[key].update(metadata)
 
     # Output path
     group_name = _make_group_name(repo_ids)
@@ -351,7 +336,7 @@ def compute_norm_stats_multi(cfg):
     print(f"action_mode: {action_mode}")
     print(f"chunk_size: {chunk_size}")
     print(f"group_name: {group_name}")
-    print(f"stride: {getattr(cfg, 'stride', 1)}")
+    print(f"stride: {stride}")
     print(f"output: {output_file}")
     print(f"total_frames (sum of episode lengths): {total_frames}")
     print(f"total_episodes: {total_episodes} (skipped: {skipped_episodes} empty episodes)")

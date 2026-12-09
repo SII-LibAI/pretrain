@@ -46,6 +46,13 @@ def test_real_registries_and_serialization(tmp_path):
         restored = draccus.parse(PreTrainedConfig, str(tmp_path / "config.json"), args=[])
     assert restored == config and restored.action_delta_indices is None
     assert not restored.output_features
+    path = tmp_path / "config.json"
+    legacy = json.loads(path.read_text(encoding="utf-8"))
+    del legacy["attention_mask"]
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    assert PreTrainedConfig.from_pretrained(tmp_path).attention_mask == "causual"
+    with pytest.raises(ValueError, match="attention_mask"):
+        small_config(attention_mask="unknown")
 
 
 def test_dataset_and_policy_configs_share_module_and_roundtrip(tmp_path):

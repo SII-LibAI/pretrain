@@ -82,7 +82,8 @@ from lerobot.policies.wsa1_5.text_embeddings import PROMPT_VERSION, TextEmbeddin
 def dataset_prompts(root, sidecar_file="meta/sidecar.json", *, enable_action=False, action_mode="delta", use_subtask=False):
     if type(enable_action) is not bool:
         raise TypeError("enable_action must be boolean")
-    path = Path(root) / sidecar_file
+    root = Path(root)
+    path = root / sidecar_file
     annotations = load_sidecar_annotations(path)
     render = condition_text
     if enable_action:
@@ -90,8 +91,8 @@ def dataset_prompts(root, sidecar_file="meta/sidecar.json", *, enable_action=Fal
             raise ValueError("Action text precomputation requires action_mode abs or delta")
         from lerobot.dataset_schemas import get_schema
         from lerobot.policies.wsa1_5.dataset_wsa1_5 import action_prompt, control_mode
-        info = json.loads((Path(root) / "meta/info.json").read_text(encoding="utf-8"))
-        if (Path(root) / "meta/annotations/action.parquet").is_file():
+        info = json.loads((root / "meta/info.json").read_text(encoding="utf-8"))
+        if (root / "meta/annotations/action.parquet").is_file():
             mode = "endpose_effector"
         else:
             schema = get_schema(info["robot_type"])
@@ -100,8 +101,11 @@ def dataset_prompts(root, sidecar_file="meta/sidecar.json", *, enable_action=Fal
             mode = control_mode(schema)
         def render(row, subtask=None):
             return action_prompt(row["task_instruction"], mode, action_mode, annotation=row, subtask=subtask)
-    episodes = load_episodes(Path(root))
-    columns = ["episode_index"] + (["tasks"] if "tasks" in episodes.column_names else [])
+    episodes = load_episodes(root)
+    columns = ["episode_index"]
+    if "tasks" in episodes.column_names:
+        columns.append("tasks")
+    subtask_fields = ("start_frame", "end_frame", "subtask_id")
     prompts = set()
     for metadata in episodes.select_columns(columns).with_format(None):
         row = annotations.get(int(metadata["episode_index"]), {})
@@ -112,8 +116,7 @@ def dataset_prompts(root, sidecar_file="meta/sidecar.json", *, enable_action=Fal
         if subtasks is not None and not isinstance(subtasks, list):
             raise ValueError(f"subtasks must be a list or null: {path}")
         for subtask in subtasks or []:
-            required = ["start_frame", "end_frame", "subtask_id"]
-            if isinstance(subtask, dict) and all(subtask.get(key) is not None for key in required):
+            if isinstance(subtask, dict) and all(subtask.get(key) is not None for key in subtask_fields):
                 prompts.add(render(resolve_subtask_annotation(row, metadata), subtask))
     return sorted(prompts)
 

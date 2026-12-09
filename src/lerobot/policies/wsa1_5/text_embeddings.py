@@ -29,8 +29,11 @@ class TextEmbeddingCache:
         self.max_length, self.text_dim = max_length, text_dim
 
     def require(self, texts):
-        missing = [text_embedding_path(self.directory, text) for text in set(texts)
-                   if not text_embedding_path(self.directory, text).is_file()]
+        missing = []
+        for text in set(texts):
+            path = text_embedding_path(self.directory, text)
+            if not path.is_file():
+                missing.append(path)
         if missing:
             raise FileNotFoundError(f"Missing {len(missing)} offline text embeddings, e.g. {missing[0]}. "
                                     "Run util_scripts/precompute_wsa1_5_text_embeddings.py on the server first.")

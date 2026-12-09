@@ -12,20 +12,18 @@ action_mask_spec: [3, -5, 3, -5]
 feature_mapping:
   observation.state: [observation.state.endpose]
   action: [observation.action.endpose]
+feature_dims:
+  observation.state.endpose: 16
+  observation.action.endpose: 16
+  observation.state: 14
+  action: 14
 
-# EEF16 后拼接 joint14，双臂共用夹爪槽位，采用关节向量中的夹爪值。
-unified_action_mode: joint_and_endpose_effector
-unified_action_mask_spec: [3, -5, 3, -5, 6, -1, 6, -1]
-unified_feature_mapping:
-  observation.state: [observation.state.endpose, observation.state]
-  action: [observation.action.endpose, action]
+# 只将原始 EEF16 放入固定 79 维布局的双臂位姿和夹爪槽位。
 unified_action_reorder: &unified_robotwin
   - [0, 7, 0, 7]
   - [8, 15, 7, 14]
-  - [22, 23, 14, 15]
-  - [29, 30, 16, 17]
-  - [16, 22, 58, 64]
-  - [23, 29, 65, 71]
+  - [7, 8, 14, 15]
+  - [15, 16, 16, 17]
 unified_state_reorder: *unified_robotwin
 
 image_mapping:

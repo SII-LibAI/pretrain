@@ -11,9 +11,20 @@ WORLD_GROUPS = ("O", "R", "M", "G")
 GROUPS = (*WORLD_GROUPS, "A")
 VISIBLE = {"O": ("O",), "R": ("O", "R"), "M": ("O", "M"), "G": ("O", "R", "M", "G"),
            "A": ("O", "R", "M", "G", "A")}
+ATTENTION_MASKS = {
+    "causual": VISIBLE,
+    "video_enhance": {**VISIBLE, "R": ("O", "R", "G"), "M": ("O", "M", "G"), "G": ("O", "G")},
+}
 
 
-def build_causal_attention_mask(lengths: Mapping[str, int], *, valid_tokens=None, device=None):
+def attention_visibility(attention_mask: str) -> Mapping[str, tuple[str, ...]]:
+    if attention_mask not in ATTENTION_MASKS:
+        raise ValueError(f"attention_mask must be one of {', '.join(ATTENTION_MASKS)}, got {attention_mask!r}")
+    return ATTENTION_MASKS[attention_mask]
+
+
+def build_causal_attention_mask(lengths: Mapping[str, int], *, valid_tokens=None, device=None,
+                                attention_mask="causual"):
     """Dynamic dense reference mask; production MoT uses equivalent block masks.
 
     valid_tokens maps groups to boolean [B,S] tensors. It masks both query and
@@ -21,6 +32,7 @@ def build_causal_attention_mask(lengths: Mapping[str, int], *, valid_tokens=None
     """
     if set(lengths) - set(GROUPS) or any(not isinstance(n, int) or n < 0 for n in lengths.values()):
         raise ValueError("Expected non-negative integer O/R/M/G/A token lengths")
+    visible = attention_visibility(attention_mask)
     offsets, cursor = {}, 0
     for group in GROUPS:
         n = lengths.get(group, 0)
@@ -28,7 +40,7 @@ def build_causal_attention_mask(lengths: Mapping[str, int], *, valid_tokens=None
         cursor += n
     mask = torch.zeros(cursor, cursor, dtype=torch.bool, device=device)
     for query in GROUPS:
-        for key in VISIBLE[query]:
+        for key in visible[query]:
             mask[offsets[query], offsets[key]] = True
     if valid_tokens is None:
         return mask

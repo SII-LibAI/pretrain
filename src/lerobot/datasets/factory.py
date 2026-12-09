@@ -327,37 +327,37 @@ def _apply_dataset_stats_overrides(
     cfg: TrainPipelineConfig, base_ds, *, include_external: bool = True
 ) -> None:
     """Install requested statistics before transforms capture dataset metadata."""
+    dataset = cfg.dataset
 
-    if cfg.dataset.use_imagenet_stats:
+    if dataset.use_imagenet_stats:
         for key in base_ds.meta.camera_keys:
             for stats_type, stats in IMAGENET_STATS.items():
-                base_ds.meta.stats[key][stats_type] = torch.tensor(
-                    stats, dtype=torch.float32
-                )
+                base_ds.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
 
-    if not include_external or not cfg.dataset.use_external_stats:
+    if not include_external or not dataset.use_external_stats:
         return
-    if cfg.dataset.external_stats_path is not None:
-        stat_path = Path(cfg.dataset.external_stats_path)
+    meta = base_ds.meta
+    if dataset.external_stats_path is not None:
+        stat_path = Path(dataset.external_stats_path)
     else:
-        robot_type = base_ds.meta.robot_type
-        action_mode = cfg.dataset.action_mode
-        stats_root = HF_LEROBOT_HOME / "stats" / robot_type
+        stats_root = HF_LEROBOT_HOME / "stats" / meta.robot_type
         if getattr(cfg.policy, "type", None) == "WSA_1_5":
             stats_root /= "unified72"
-        stat_path = stats_root / action_mode / "stats.json"
+        stat_path = stats_root / dataset.action_mode / "stats.json"
     if not stat_path.exists():
         raise FileNotFoundError(
             f"use_external_stats=True but no file found at {stat_path}."
         )
     ext_stats = cast_stats_to_numpy(load_json(stat_path))
-    if getattr(getattr(cfg, "policy", None), "type", None) == "WSA_1_5" and base_ds.meta.robot_type == "robotwin":
-        schema = get_schema("robotwin").for_action_space("unified72")
-        missing = set(schema.get_state_keys() + schema.get_action_keys()) - ext_stats.keys()
-        if missing:
-            raise ValueError(f"{stat_path}: missing RoboTwin statistics for {sorted(missing)}")
+    if getattr(getattr(cfg, "policy", None), "type", None) == "WSA_1_5":
+        schema = get_schema(meta.robot_type)
+        if schema.feature_dims:
+            schema = schema.for_action_space("unified72")
+            missing = set(schema.get_state_keys() + schema.get_action_keys()) - ext_stats.keys()
+            if missing:
+                raise ValueError(f"{stat_path}: missing {schema.robot_type} statistics for {sorted(missing)}")
     logging.info("Using external stats from %s", stat_path)
-    base_ds.meta.stats.update(ext_stats)
+    meta.stats.update(ext_stats)
 
 
 def _build_single_dataset(

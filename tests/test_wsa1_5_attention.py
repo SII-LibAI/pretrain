@@ -4,6 +4,7 @@ import pytest
 import torch
 from torch import nn
 
+from lerobot.policies.wsa1_5.attention import GROUPS as ALL_GROUPS
 from lerobot.policies.wsa1_5.attention import WORLD_GROUPS as GROUPS, VISIBLE, build_causal_attention_mask, masked_attention
 from lerobot.policies.wsa1_5.mot import CausalMoT, ExpertState
 
@@ -25,9 +26,9 @@ class SmallBlock(nn.Module):
         self.ffn = nn.Sequential(nn.Linear(width, width * 2), nn.GELU(), nn.Linear(width * 2, width))
 
 
-def fixture():
+def fixture(groups=GROUPS):
     torch.manual_seed(7)
-    widths = dict(zip(GROUPS, [8, 12, 16, 10]))
+    widths = dict(zip(groups, [8, 12, 16, 10, 14]))
     states = {g: ExpertState(torch.randn(2, 3, w, requires_grad=True), torch.zeros(2, 6, w),
                              torch.ones(2, 3, dtype=torch.bool)) for g, w in widths.items()}
     experts = {g: SimpleNamespace(blocks=nn.ModuleList([SmallBlock(w) for _ in range(3)]))
@@ -65,25 +66,33 @@ def test_empty_rows_and_reference(backend):
     assert torch.isfinite(q.grad).all()
 
 
+@pytest.mark.parametrize("attention_mask,rows", [
+    ("causual", ("10000", "11000", "10100", "11110", "11111")),
+    ("video_enhance", ("10000", "11010", "10110", "10010", "11111")),
+])
 @pytest.mark.parametrize("checkpointing", [False, True])
-def test_all_causal_dependencies_and_gradients(checkpointing):
-    states, experts = fixture()
-    mot = CausalMoT(gradient_checkpointing=checkpointing)
+def test_all_causal_dependencies_and_gradients(checkpointing, attention_mask, rows):
+    expected = {group: dict(zip(ALL_GROUPS, [flag == "1" for flag in row], strict=True))
+                for group, row in zip(ALL_GROUPS, rows, strict=True)}
+    dense = build_causal_attention_mask(dict.fromkeys(ALL_GROUPS, 1), attention_mask=attention_mask)
+    assert dense.tolist() == [list(row.values()) for row in expected.values()]
+    states, experts = fixture(ALL_GROUPS)
+    mot = CausalMoT(gradient_checkpointing=checkpointing, attention_mask=attention_mask)
     original, _ = mot(states, experts)
-    for source in GROUPS:
+    for source in ALL_GROUPS:
         changed = {g: ExpertState(s.tokens.clone(), s.modulation, s.valid) for g, s in states.items()}
         changed[source].tokens = changed[source].tokens + torch.randn_like(changed[source].tokens) * 10
         altered, _ = mot(changed, experts)
-        for query in GROUPS:
-            if source not in VISIBLE[query]:
+        for query in ALL_GROUPS:
+            if not expected[query][source]:
                 torch.testing.assert_close(original[query], altered[query], atol=0, rtol=0)
             else:
                 assert not torch.allclose(original[query], altered[query])
-    for query in GROUPS:
-        grads = torch.autograd.grad(original[query].square().sum(), [states[g].tokens for g in GROUPS],
+    for query in ALL_GROUPS:
+        grads = torch.autograd.grad(original[query].square().sum(), [states[g].tokens for g in ALL_GROUPS],
                                     retain_graph=True, allow_unused=True)
-        for source, grad in zip(GROUPS, grads, strict=True):
-            if source not in VISIBLE[query]:
+        for source, grad in zip(ALL_GROUPS, grads, strict=True):
+            if not expected[query][source]:
                 assert grad is None or not grad.any()
             else:
                 assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0

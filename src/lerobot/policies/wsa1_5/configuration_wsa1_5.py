@@ -8,6 +8,7 @@ from lerobot.datasets.retarget_actions import DEFAULT_IDLE_ROTATION_THRESHOLD
 from lerobot.optim.optimizers import AdamWConfig
 from lerobot.optim.schedulers import MultiGroupCosineDecayWithWarmupSchedulerConfig
 
+from .attention import attention_visibility
 from .utils.temporal import TemporalLayout
 
 
@@ -57,6 +58,7 @@ class WSA1_5Config(PreTrainedConfig):
     motion_initialization: str = "wan_width_interpolation"
     goal_initialization: str = "wan_width_interpolation"
     attention_backend: str = "sdpa"
+    attention_mask: str = "causual"
     gradient_checkpointing: bool = True
     gradient_accumulation_steps: int = 1
     flow_shift: float = 5.0
@@ -100,6 +102,7 @@ class WSA1_5Config(PreTrainedConfig):
 
     def __post_init__(self):
         super().__post_init__()
+        attention_visibility(self.attention_mask)
         if type(self.enable_action) is not bool:
             raise TypeError("enable_action must be boolean")
         if self.sparse_frame_encoding not in {"joint", "independent"}:

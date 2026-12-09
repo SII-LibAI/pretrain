@@ -20,6 +20,7 @@ for path in (REPO_ROOT, REPO_ROOT / "src"):
         sys.path.insert(0, str(path))
 
 from evaluation.RoboTwin.wsa1_5.policy import WSA1_5Agent
+from lerobot.policies.wsa1_5.attention import ATTENTION_MASKS
 
 
 TASK_NAMES = [
@@ -85,6 +86,7 @@ def parse_args():
     parser.add_argument("--instruction-type", default="unseen")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--action-mode", choices=("auto", "abs", "delta"), default="auto")
+    parser.add_argument("--attention-mask", choices=ATTENTION_MASKS, help="Defaults to the checkpoint attention mask")
     parser.add_argument("--control", choices=("auto", "eef", "joint"), default="auto",
                         help="RoboTwin execution interface; auto uses the native action schema.")
     parser.add_argument("--dtype", choices=("auto", "float32", "bfloat16", "float16"), default="auto")

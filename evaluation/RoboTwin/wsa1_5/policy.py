@@ -156,6 +156,9 @@ class WSA1_5Agent:
             if type(args.action_sampler_steps) is not int or args.action_sampler_steps <= 0:
                 raise ValueError("action_sampler_steps must be a positive integer")
             cfg.action_sampler_steps = args.action_sampler_steps
+        attention_mask = getattr(args, "attention_mask", None)
+        if attention_mask is not None:
+            cfg.attention_mask = attention_mask
         cfg.device = args.device
         if args.tokenizer_path:
             cfg.tokenizer_path = str(args.tokenizer_path)
@@ -171,9 +174,10 @@ class WSA1_5Agent:
             if data_cfg.get("use_subtask"):
                 logging.warning("RoboTwin evaluation uses the original task instruction; no ground-truth subtask/endpoint is supplied")
         policy = WSA1_5_Policy.from_pretrained(args.ckpt_path, config=cfg)
-        logging.info("[WSA eval] control=%s action_mode=%s dtype=%s history=%sx%s encoding=%s chunk=%s action_sampler_steps=%s",
-                     control, cfg.action_mode, cfg.dtype, cfg.num_history_frame, cfg.history_frame_stride,
-                     cfg.sparse_frame_encoding, cfg.action_chunk_size, cfg.action_sampler_steps)
+        logging.info("[WSA eval] control=%s action_mode=%s attention_mask=%s dtype=%s history=%sx%s "
+                     "encoding=%s chunk=%s action_sampler_steps=%s", control, cfg.action_mode, cfg.attention_mask,
+                     cfg.dtype, cfg.num_history_frame, cfg.history_frame_stride, cfg.sparse_frame_encoding,
+                     cfg.action_chunk_size, cfg.action_sampler_steps)
         return cls(policy, codec, view_keys=view_keys, infer_horizon=args.infer_horizon,
                    text_cache=args.text_cache, text_encoder_path=args.text_encoder_path,
                    tokenizer_path=args.tokenizer_path, text_device=args.text_device, control=control)

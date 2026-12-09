@@ -9,6 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 
 def main():
+    from lerobot.policies.wsa1_5.attention import ATTENTION_MASKS
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--dataset-root", type=Path, required=True, help="One dataset, for actual schema/statistics")
@@ -17,6 +19,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--text-cache", type=Path)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--attention-mask", choices=ATTENTION_MASKS, help="Defaults to the checkpoint attention mask")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--include-world", action="store_true", help="Decode the same rollout used by Action; no second plan")
     args = parser.parse_args()
@@ -35,6 +38,8 @@ def main():
     cfg.device = args.device
     if not isinstance(cfg, WSA1_5Config) or not cfg.enable_action:
         raise ValueError("Action inference requires a Stage-2 checkpoint")
+    if args.attention_mask is not None:
+        cfg.attention_mask = args.attention_mask
     info = json.loads((args.dataset_root / "meta/info.json").read_text(encoding="utf-8"))
     stats = json.loads((args.dataset_root / "meta/stats.json").read_text(encoding="utf-8"))
     saved_stats = args.checkpoint / "stats.json"

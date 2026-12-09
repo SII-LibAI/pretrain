@@ -7,7 +7,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from .attention import GROUPS, VISIBLE, masked_attention
+from .attention import GROUPS, attention_visibility, masked_attention
 
 
 @dataclass
@@ -44,10 +44,11 @@ class CausalMoT(nn.Module):
     attention width is num_heads * head_dim, independent of expert hidden width.
     Only permitted key groups are gathered, avoiding a global NxN score matrix.
     """
-    def __init__(self, *, backend="sdpa", gradient_checkpointing=False):
+    def __init__(self, *, backend="sdpa", gradient_checkpointing=False, attention_mask="causual"):
         super().__init__()
         self.backend = backend
         self.gradient_checkpointing = gradient_checkpointing
+        self.visible = attention_visibility(attention_mask)
 
     def _layer(self, tokens, groups, states, blocks):
         qkv, mods = {}, {}
@@ -68,7 +69,7 @@ class CausalMoT(nn.Module):
         outputs = []
         for group, token in zip(groups, tokens, strict=True):
             block, state = blocks[group], states[group]
-            sources = [source for source in VISIBLE[group] if source in qkv]
+            sources = [source for source in self.visible[group] if source in qkv]
             k = torch.cat([qkv[source][1] for source in sources], 2)
             v = torch.cat([qkv[source][2] for source in sources], 2)
             key_valid = torch.cat([flags[source] for source in sources], 1)

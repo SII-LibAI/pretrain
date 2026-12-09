@@ -37,7 +37,7 @@ HAND_NAMES = {0: "left hand", 1: "right hand", 2: "both hands"}
 
 
 def compose_rgb_views(views, valid, height=384, width=320):
-    """Official WSA robotwin layout: top 2/3, then left/right bottom 1/3."""
+    """Place the main view above the two wrist views."""
     if len(views) != 3 or len(valid) != 3 or height % 3 or width % 2:
         raise ValueError("Expected three ordered views and a valid WSA canvas size")
     sizes = [(height * 2 // 3, width), (height // 3, width // 2), (height // 3, width // 2)]
@@ -176,12 +176,14 @@ def _reorder(value, spec, dim):
 
 class ActionCodec:
     """Use schema mappings and the stats already selected by the dataset factory."""
+
     def __init__(self, meta, config, *, schema=None):
         if schema is None:
             schema = get_schema(meta.robot_type)
             keys = schema.get_state_keys() + schema.get_action_keys()
-            if any(key in meta.features for key in keys):
+            if schema.feature_dims or any(key in meta.features for key in keys):
                 schema = schema.for_action_space("unified72")
+        schema.validate_feature_shapes(meta.features)
         self.schema = schema
         self.control_mode = control_mode(self.schema)
         self.config = config
@@ -191,30 +193,34 @@ class ActionCodec:
             raise ValueError(f"Partial action schema for {meta.robot_type}: {self.action_keys}")
         self.has_action = all(present)
         self.has_state = all(key in meta.features for key in self.state_keys)
-        if self.schema.robot_type == "robotwin" and not (self.has_action and self.has_state):
-            raise ValueError(f"RoboTwin requires {self.state_keys + self.action_keys}")
         if self.has_action and not self.has_state:
             raise ValueError("Action supervision requires the current state features declared by the schema")
-        if (self.has_action and config.action_mode == "delta" and self.control_mode == "endpose_effector"
+        if (self.has_action and config.action_mode == "delta"
+                and self.control_mode in {"endpose_effector", "joint_and_endpose_effector"}
                 and not self.schema.eef_quaternion_order):
             raise ValueError(f"{self.schema.robot_type}: EEF delta requires a declared quaternion layout")
         self.stats = {}
         if not self.has_state and not self.has_action:
             return  # Masked placeholders for world-only sources in a mixed dataset.
         stats = meta.stats
+        expected_metadata = action_stats_metadata(schema, config.action_mode) if self.has_action else {}
         for key in self.state_keys + (self.action_keys if self.has_action else []):
-            dim = meta.features[key]["shape"]
-            if len(dim) != 1:
+            shape = tuple(meta.features[key]["shape"])
+            if len(shape) != 1:
                 raise ValueError(f"State/action source {key} must be a vector feature")
-            if self.schema.robot_type == "robotwin" and dim[0] != (16 if key.endswith(".endpose") else 14):
-                raise ValueError(f"Invalid RoboTwin feature size for {key}: {dim}")
-            if key in self.action_keys:
-                metadata = action_stats_metadata(self.schema, config.action_mode)
-                if any(stats[key].get(name) != value for name, value in metadata.items()):
-                    raise ValueError(f"{self.schema.robot_type}: recompute WSA1.5 statistics for {key} ({metadata})")
-            entry = {name: np.asarray(stats[key][name], dtype=np.float32) for name in ["mean", "std"]}
-            if (any(value.shape != tuple(dim) or not np.isfinite(value).all() for value in entry.values())
-                    or (entry["std"] < 0).any()):
+            if key not in stats:
+                raise KeyError(f"{schema.robot_type}: missing normalization statistics for {key}")
+            source_stats = stats[key]
+            if expected_metadata and key in self.action_keys:
+                actual_metadata = {name: source_stats.get(name) for name in expected_metadata}
+                if actual_metadata != expected_metadata:
+                    raise ValueError(
+                        f"{schema.robot_type}: incompatible statistics for {key}; "
+                        f"expected {expected_metadata}, found {actual_metadata}; recompute WSA1.5 statistics"
+                    )
+            entry = {name: np.asarray(source_stats[name], dtype=np.float32) for name in ("mean", "std")}
+            invalid_stats = any(value.shape != shape or not np.isfinite(value).all() for value in entry.values())
+            if invalid_stats or (entry["std"] < 0).any():
                 raise ValueError(f"Invalid mean/std statistics for {key}")
             self.stats[key] = entry
         self.normalize_state = NormalizeTransformFn(selected_keys=self.state_keys, mode="mean_std", norm_stats=self.stats)
@@ -235,24 +241,27 @@ class ActionCodec:
 
     def encode(self, state, action=None):
         cfg = self.config
-        raw = torch.cat([torch.as_tensor(state[k], dtype=torch.float32) for k in self.state_keys], -1)
-        if raw.ndim != 1 or not torch.isfinite(raw).all():
+        schema = self.schema
+        raw_state = torch.cat([torch.as_tensor(state[k], dtype=torch.float32) for k in self.state_keys], -1)
+        if raw_state.ndim != 1 or not torch.isfinite(raw_state).all():
             raise ValueError("Current state must be a finite vector")
-        raw = eef_to_xyzw(raw, self.schema.eef_quaternion_order, self.schema.eef_quaternion_starts)
-        normalized_state = self.normalize_state(dict(zip(self.state_keys, raw.split(self.state_sizes), strict=True)))
-        result = {"state": _reorder(torch.cat([normalized_state[k] for k in self.state_keys], -1),
-                                    self.schema.state_reorder, cfg.max_state_dim), "state_valid": torch.tensor(True)}
+        raw_state = eef_to_xyzw(raw_state, schema.eef_quaternion_order, schema.eef_quaternion_starts)
+        state_fields = dict(zip(self.state_keys, raw_state.split(self.state_sizes), strict=True))
+        normalized_state = self.normalize_state(state_fields)
+        state_vector = torch.cat([normalized_state[k] for k in self.state_keys], -1)
+        result = {"state": _reorder(state_vector, schema.state_reorder, cfg.max_state_dim),
+                  "state_valid": torch.tensor(True)}
         if action is None:
             return result
-        values = {key: torch.as_tensor(action[key], dtype=torch.float32) for key in self.action_keys}
-        chunk = torch.cat([values[k] for k in self.action_keys], -1)
+        chunk = torch.cat([torch.as_tensor(action[k], dtype=torch.float32) for k in self.action_keys], -1)
         if chunk.ndim != 2 or not torch.isfinite(chunk).all():
             raise ValueError("Actions must be a finite [chunk,source_action_dim] tensor")
-        chunk = eef_to_xyzw(chunk, self.schema.eef_quaternion_order, self.schema.eef_quaternion_starts)
-        chunk = transform_action(chunk, raw, self.schema, cfg.action_mode)
-        norm = self.normalize_action(dict(zip(self.action_keys, chunk.split(self.action_sizes, -1), strict=True)))
-        result["action"] = _reorder(torch.cat([norm[k] for k in self.action_keys], -1),
-                                    self.schema.action_reorder, cfg.max_action_dim)
+        chunk = eef_to_xyzw(chunk, schema.eef_quaternion_order, schema.eef_quaternion_starts)
+        chunk = transform_action(chunk, raw_state, schema, cfg.action_mode)
+        action_fields = dict(zip(self.action_keys, chunk.split(self.action_sizes, -1), strict=True))
+        normalized_action = self.normalize_action(action_fields)
+        action_vector = torch.cat([normalized_action[k] for k in self.action_keys], -1)
+        result["action"] = _reorder(action_vector, schema.action_reorder, cfg.max_action_dim)
         return result
 
     def decode(self, action, state):

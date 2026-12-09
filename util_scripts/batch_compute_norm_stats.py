@@ -131,7 +131,8 @@ def main() -> None:
                     chunk_size=args.chunk_size,
                     num_workers=min(args.num_workers, len(dataset_paths)),
                     output_dir=temporary_dir,
-                )
+                ),
+                action_space="legacy",
             )
             generated_stats = Path(temporary_dir) / _make_group_name(repo_ids) / "stats.json"
             if not generated_stats.is_file():

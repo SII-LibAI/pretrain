@@ -7,10 +7,10 @@
 - RGB 和 motion 预测未来 `FUTURE_FRAMES` 个采样时刻。第 `i` 个时刻为 `t + i × FRAME_STRIDE`，`FUTURE_FRAMES` 必须是正的 4 的倍数。
 - 3D 只预测 schema 的主视角 `image0`。未来窗口最后一帧的主视角经双线性缩放到 `256×256`，对应 VGGT-Omega 输出的 273 个特征 token。设置 `FUTURE_FRAMES=8 FRAME_STRIDE=4` 即监督 `t+32`。窗口可跨子任务，末帧超出有效范围时屏蔽该样本的 3D 损失。`USE_SUBTASK` 只控制提示词。
 - MoT 的 Action 分支可以读取当前图像 O、未来 RGB R、motion M、3D G 和 Action A。关闭一个分支时，Action 读取其余可用分支。
-- State 和 action 固定为 79 维。前 72 维按 Unified72 schema 布局，末尾 `[72:79]` 为主动视角 EEF 的 `xyz + xyzw`。训练只监督有标注且有效的维度。合成数据仍使用左臂在前的 `human_eef` 手腕和夹爪标注，RoboTwin 同时使用 EEF 与关节标注。
+- State 和 action 固定为 79 维。前 72 维按 Unified72 schema 布局，末尾 `[72:79]` 为主动视角 EEF 的 `xyz + xyzw`。训练只监督有标注且有效的维度。RoboTwin 默认只使用双臂 EEF 和夹爪标注，选择哪些原始列由 schema 决定。
 - `delta` 模式以当前 state 为锚点，EEF 的位置相减，旋转用 `q_current⁻¹ ⊗ q_target`，夹爪保持绝对开度。夹爪 `0` 为闭合，`1` 为打开。其他原生四元数 EEF 数据也需要在 schema 中声明 `eef_quaternion_order`。
 
-使用本版 79 维 Action checkpoint，或从世界模型初始化 Action。切换到本版后，RoboTwin 需重算包含 EEF 与关节的统计，并预计算与联合控制提示词匹配的文本缓存。
+使用本版 79 维 Action checkpoint，或从世界模型初始化 Action。RoboTwin 的归一化统计和离线文本缓存需与当前 schema 一致。
 
 ## 1. 安装
 
@@ -65,7 +65,7 @@ DATA_ROOT/
 - `meta/info.json` 的 `robot_type` 决定 [schema](src/lerobot/dataset_schemas/configs)。主相机必须映射到 `observation.images.image0`。`image1`、`image2` 和 `observation.motion` 可缺少，缺失区域归一化后为 `-1` 并带无效 mask。RGB 和 motion 视频均需为三通道。
 - 每个样本需要原始任务文本。没有可用子任务时，提示词仍含前缀和原始 task。启用子任务时，标注的 `start_frame`、`end_frame` 是 episode 内的包含式索引；`subtask_text`、`hand_used` 和 `scene` 可选。
 - 合成动作 Parquet 需要 `index`、`episode_index`、`frame_index`，以及左右两侧的 `human_eef.<side>.{pos,rot,grasp,valid}`。原始姿态旋转用 `xyzw`，两臂在同一参考系。锚点和采样动作帧都需双臂有效。可选的 `action.head_eef` 或 `head.eef` 提供 7D 主动视角位姿，缺列或无效时间点对应的 head 动作维度会被屏蔽。动作未来首帧是 `t+ACTION_FRAME_STRIDE`，原生动作列的窗口从 `t` 开始。
-- RoboTwin Clean 用 `robot_type=robotwin`。默认布局读取 `observation.state.endpose` 和 `observation.action.endpose` 的 16D 末端向量，以及 `observation.state` 和 `action` 的 14D 关节向量。原始 EEF 四元数为 `wxyz`，模型内部用 `xyzw`，评测时转换回 `wxyz`。RoboTwin 的 head 动作槽位保持掩蔽。目录组织为 `$ROBOTWIN_ROOT/<task>/aloha-agilex_clean_*`。 [RoboTwin schema](src/lerobot/dataset_schemas/configs/robotwin.yaml)
+- RoboTwin Clean 用 `robot_type=robotwin`。默认读取 `observation.state.endpose` 和 `observation.action.endpose` 的 16D 末端向量。原始 EEF 四元数为 `wxyz`，模型内部用 `xyzw`，评测时转换回 `wxyz`。关节及 head 动作槽位默认掩蔽。目录组织为 `$ROBOTWIN_ROOT/<task>/aloha-agilex_clean_*`。 [RoboTwin schema](src/lerobot/dataset_schemas/configs/robotwin.yaml)
 - 原生动作数据的 schema 需要声明 Unified72 映射。现有 Three Piper 的原始 20D 关节 schema 需要重新映射，主动视角的 7D 槽位需要 EEF 位姿标注。
 
 ## 4. 提前计算文本 embedding
@@ -135,7 +135,7 @@ bash launch/wsa_1_5_midtrain.sh
 
 ```bash
 export ROBOTWIN_ROOT=/path/to/RoboTwin-Clean
-export EXTERNAL_STATS_PATH="$PWD/stats/robotwin_unified72_delta/stats.json"
+export EXTERNAL_STATS_PATH="$PWD/stats/robotwin_eef_delta/stats.json"
 export ACTION_MODE=delta ACTION_CHUNK_SIZE=32 ACTION_FRAME_STRIDE=1
 export INIT_CHECKPOINT_PATH=/path/to/midtrain/checkpoints/last/pretrained_model
 
@@ -143,7 +143,7 @@ mapfile -t clean_repos < <(
   find -L "$ROBOTWIN_ROOT" -mindepth 2 -maxdepth 2 -type d -name 'aloha-agilex_clean_*' | sort
 )
 python util_scripts/compute_norm_stats_multi.py \
-  --repo_ids "${clean_repos[@]}" --action-space unified72 --action_mode "$ACTION_MODE" \
+  --repo_ids "${clean_repos[@]}" --action_mode "$ACTION_MODE" \
   --chunk_size "$ACTION_CHUNK_SIZE" --stride "$ACTION_FRAME_STRIDE" \
   --num_workers 8 --output_file "$EXTERNAL_STATS_PATH"
 
@@ -153,6 +153,28 @@ bash launch/wsa_1_5_posttrain_robotwin_clean.sh
 ```
 
 `ENABLE_ACTION=false` 可复用这个 launcher 做 RoboTwin 视频适配。若使用离线文本，为该实验预计算 `--no-enable-action --no-use-subtask` 对应的提示词。
+
+统计脚本按 schema 选取原始列。已有 EEF 统计必须使用同样的四元数约定和 `abs` / `delta` 动作表示，并与训练的动作窗口和步幅一致。旧版按原始 `wxyz` 计算的统计需要重新生成。
+
+如果需要同时监督 EEF 和关节，在 `robotwin.yaml` 中替换以下字段。原始 EEF 仍放在关节列之前，四元数起点沿用 `[3, 11]`，夹爪槽位采用关节向量中的值。
+
+```yaml
+action_mode: joint_and_endpose_effector
+action_mask_spec: [3, -5, 3, -5, 6, -1, 6, -1]
+feature_mapping:
+  observation.state: [observation.state.endpose, observation.state]
+  action: [observation.action.endpose, action]
+unified_action_reorder: &unified_robotwin
+  - [0, 7, 0, 7]
+  - [8, 15, 7, 14]
+  - [22, 23, 14, 15]
+  - [29, 30, 16, 17]
+  - [16, 22, 58, 64]
+  - [23, 29, 65, 71]
+unified_state_reorder: *unified_robotwin
+```
+
+切换后重新计算动作统计和文本缓存，并在评测时使用训练所用的 schema。两种策略的模型宽度都是 79。
 
 ### 断点恢复
 
@@ -196,4 +218,4 @@ TEXT_ENCODER_PATH="$TEXT_ENCODER_PATH" TOKENIZER_PATH="$TOKENIZER_PATH" \
 bash evaluation/RoboTwin/wsa1_5/eval_ngpu.sh
 ```
 
-默认读取 checkpoint 内按 `robot_type` 保存的 `stats.json`，可以通过 `STATS_PATH` 指定同一表示和动作模式的统计。评测要求 `action_frame_stride=1`。按默认布局训练的 RoboTwin checkpoint 可用 `CONTROL=eef` 执行 16D 末端控制，或用 `CONTROL=joint` 执行 14D 关节控制。
+默认读取 checkpoint 内按 `robot_type` 保存的 `stats.json`，可以通过 `STATS_PATH` 指定同一表示和动作模式的统计。评测要求 `action_frame_stride=1`。默认 schema 对应 `CONTROL=eef`。用 EEF 和关节共同监督的 schema 训练后，可选 `CONTROL=eef` 或 `CONTROL=joint`。

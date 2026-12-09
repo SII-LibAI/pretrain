@@ -296,6 +296,8 @@ def save_prediction(output, observed, prediction, config, source, gt):
 
 
 def main():
+    from lerobot.policies.wsa1_5.attention import ATTENTION_MASKS
+
     parser = argparse.ArgumentParser(
         description="Predict future RGB, motion and depth from current RGB and text. "
                     "Use --with-action to additionally condition on native robot state and run Action.")
@@ -305,6 +307,7 @@ def main():
     parser.add_argument("--frame-index", type=int, help="episode 内帧索引；省略则随机抽取")
     parser.add_argument("--output", type=Path, required=True, help="空输出目录")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--attention-mask", choices=ATTENTION_MASKS, help="Defaults to the checkpoint attention mask")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--omega-checkpoint", type=Path, help="256 Text-Alignment Omega 权重；默认使用模型配置中的路径")
     parser.add_argument("--with-action", action="store_true", help="Joint world/action rollout using native robot state")
@@ -336,6 +339,8 @@ def main():
     config = PreTrainedConfig.from_pretrained(args.checkpoint)
     if not isinstance(config, WSA1_5Config) or not config.enable_rgb:
         raise ValueError("需要启用 RGB 分支的 WSA1.5 checkpoint")
+    if args.attention_mask is not None:
+        config.attention_mask = args.attention_mask
     if args.with_action and not config.enable_action:
         parser.error("--with-action requires an Action checkpoint")
     if not config.enable_3d_queries:

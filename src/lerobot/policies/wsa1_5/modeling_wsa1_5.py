@@ -11,7 +11,7 @@ import torch.nn.functional as F
 
 from lerobot.policies.pretrained import PreTrainedPolicy
 
-from .attention import VISIBLE
+from .attention import attention_visibility
 from .configuration_wsa1_5 import WSA1_5Config
 from .experts import ActionExpert, FrozenWanVAE, RGBVideoExpert, MotionDiTExpert, WorldFlow, wan_config
 from .future_3d import Future3DExpert, geometric_feature_loss
@@ -56,6 +56,7 @@ class WSA1_5_Policy(PreTrainedPolicy):
         self.flow = components.flow
         if self.flow.layout != self.layout:
             raise ValueError("WorldFlow temporal layout must match policy.future_frames")
+        self.flow.mot.visible = attention_visibility(config.attention_mask)
         self.future_3d = components.future_3d if config.enable_3d_queries else None
         if config.enable_3d_queries and self.future_3d is None:
             raise ValueError("enable_3d_queries requires a Future3DExpert")
@@ -192,10 +193,13 @@ class WSA1_5_Policy(PreTrainedPolicy):
         cfg = self.config
         if cfg.freeze_rgb:
             self.flow.rgb.requires_grad_(False)
-        action_keys = VISIBLE["A"] if cfg.enable_action and cfg.lambda_action > 0 else ()
-        action_reads_goal = "G" in action_keys
-        goal_used = self.future_3d is not None and (cfg.use_3d_supervision or action_reads_goal)
-        motion_used = cfg.lambda_motion > 0 or "M" in action_keys or (goal_used and "M" in VISIBLE["G"])
+        visible = self.flow.mot.visible
+        action_keys = visible["A"] if cfg.enable_action and cfg.lambda_action > 0 else ()
+        goal_keys_needed = ("G" in action_keys
+                            or (cfg.enable_rgb and cfg.lambda_rgb > 0 and "G" in visible["R"])
+                            or (cfg.enable_motion and cfg.lambda_motion > 0 and "G" in visible["M"]))
+        goal_used = self.future_3d is not None and (cfg.use_3d_supervision or goal_keys_needed)
+        motion_used = cfg.lambda_motion > 0 or "M" in action_keys or (goal_used and "M" in visible["G"])
         if self.flow.motion is not None and (cfg.freeze_motion or not motion_used):
             self.flow.motion.requires_grad_(False)
         if self.future_3d is not None:
@@ -204,8 +208,8 @@ class WSA1_5_Policy(PreTrainedPolicy):
             if cfg.freeze_heads or not cfg.use_3d_supervision:
                 self.future_3d.feature_heads.requires_grad_(False)
             last_supervised = cfg.use_3d_supervision and len(self.future_3d.blocks) - 1 in self.future_3d.student_layers
-            if action_reads_goal and not last_supervised and not cfg.freeze_3d:
-                # A only consumes the final G block's keys and values.
+            if goal_keys_needed and not last_supervised and not cfg.freeze_3d:
+                # Other groups consume the final G block's keys and values, but not its output.
                 last = self.future_3d.blocks[-1]
                 for module in [last.self_attn.q, last.self_attn.norm_q, last.self_attn.o, last.ffn, last.norm2]:
                     module.requires_grad_(False)

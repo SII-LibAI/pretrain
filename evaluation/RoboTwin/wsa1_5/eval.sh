@@ -57,6 +57,7 @@ COMMAND=(python -u "${SCRIPT_DIR}/inference.py"
   --seed "${SEED:-42}" --fps "${FPS:-30}" --log-level "${LOG_LEVEL:-INFO}")
 STATS_PATH="${STATS_PATH:-${EXTERNAL_STATS_PATH:-}}"
 [[ -z "${ACTION_SAMPLER_STEPS:-}" ]] || COMMAND+=(--action-sampler-steps "$ACTION_SAMPLER_STEPS")
+[[ -z "${ATTENTION_MASK:-}" ]] || COMMAND+=(--attention-mask "$ATTENTION_MASK")
 [[ -z "$STATS_PATH" ]] || COMMAND+=(--stats-path "$(realpath "$STATS_PATH")")
 [[ -z "${TEXT_CACHE:-}" ]] || COMMAND+=(--text-cache "$(realpath "$TEXT_CACHE")")
 [[ -z "${TEXT_ENCODER_PATH:-}" ]] || COMMAND+=(--text-encoder-path "$(realpath "$TEXT_ENCODER_PATH")")

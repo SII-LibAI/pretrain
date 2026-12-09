@@ -17,6 +17,6 @@ repo_ids="$(bash util_scripts/discover_wsa1_5_datasets.sh "$DATA_ROOT")"
 read -ra REPOS <<< "$repo_ids"
 export HF_LEROBOT_HOME="$DATA_ROOT"
 exec python util_scripts/compute_norm_stats_multi.py \
-    --repo_ids "${REPOS[@]}" --action-space unified72 \
+    --repo_ids "${REPOS[@]}" \
     --action_mode "$ACTION_MODE" --chunk_size "$ACTION_CHUNK_SIZE" --stride "$ACTION_FRAME_STRIDE" \
     --num_workers "${STATS_NUM_WORKERS:-8}" --output_file "$EXTERNAL_STATS_PATH"

@@ -734,3 +734,22 @@ def test_action_without_goal_attention_freezes_unsupervised_goal_and_motion(monk
     assert {group["name"] for group in policy.get_optim_params()} == {"rgb", "action"}
     assert policy.action_expert.head.weight.grad.abs().sum() > 0
     assert all(p.grad is not None for p in policy.parameters() if p.requires_grad)
+
+
+@pytest.mark.parametrize("mask,goal_trains", [("causual", False), ("video_enhance", True)])
+def test_policy_uses_attention_mask_for_video_training_and_sampling(mask, goal_trains):
+    policy = action_policy(attention_mask=mask, enable_action=False, lambda_rgb=1, lambda_3d=0,
+                           sampler_steps=2, num_history_frame=0)
+    batch = action_batch(policy.config)
+    reading_goal = []
+    policy.flow.mot.register_forward_pre_hook(lambda mot, _: reading_goal.append("G" in mot.visible["R"]))
+    loss, _ = policy.training_forward(batch)
+    loss.backward()
+    goal = policy.future_3d
+    assert (goal.blocks[-1].self_attn.k.weight.grad is not None) == goal_trains
+    assert not goal.blocks[-1].self_attn.q.weight.requires_grad
+    assert not any(p.requires_grad for p in goal.feature_heads.parameters())
+    assert all(p.grad is not None for p in policy.parameters() if p.requires_grad)
+    policy.predict_future(batch["observed_rgb"], batch["condition_text"], observed_valid=batch["observed_valid"],
+                          text_embedding=batch["text_embedding"], text_valid=batch["text_valid"])
+    assert reading_goal == [goal_trains] * (1 + policy.config.sampler_steps)
