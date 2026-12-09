@@ -15,39 +15,28 @@ from test_wsa1_5_observation_encoding import make_policy
 
 
 @pytest.mark.parametrize("all_valid", [True, False])
-def test_omega_batches_all_samples_with_wsa_repeated_missing_cameras(monkeypatch, all_valid):
-    valid = (torch.ones(8, 3, dtype=torch.bool) if all_valid else torch.tensor([
-        [True, True, True], [True, False, True], [True, True, True], [False, False, False],
-        [True, False, True], [False, True, False], [True, False, False],
+def test_omega_batches_valid_single_view_targets(monkeypatch, all_valid):
+    valid = (torch.ones(8, 1, dtype=torch.bool) if all_valid else torch.tensor([
+        [True], [True], [True], [False], [True], [False], [True],
     ]))
-    views = [[torch.full((3, 16 + v * 4, 20), 0.1 + sample * 0.1 + v * 0.01)
-              if valid[sample, v] else torch.full((3, 16, 16), float("nan"))
-              for v in range(3)] for sample in range(len(valid))]
+    views = [[torch.full((3, 16 + sample, 20), 0.1 + sample * 0.1)
+              if valid[sample, 0] else torch.full((3, 16, 16), float("nan"))]
+             for sample in range(len(valid))]
     teacher = OmegaTeacher("unused", layers=(4,), dtype=torch.float32)
     calls, loads = [], []
 
     def aggregator(images):
         assert images.shape[2:] == (3, 256, 256)
         calls.append(tuple(images.shape[:2]))
-        # Depend on other views of the SAME sample to detect accidental batch/view flattening.
-        base = images.mean((2, 3, 4)) + images.mean((1, 2, 3, 4))[:, None]
+        base = images.mean((2, 3, 4))
         feature = base[:, :, None, None].expand(-1, -1, 273, 2048)
         return {4: feature}, 17
 
     teacher.model = SimpleNamespace(aggregator=aggregator)
     monkeypatch.setattr(teacher, "_load", lambda device: loads.append(device))
     result, mask = teacher.features(views, valid, torch.device("cpu"))
-    assert calls == ([(8, 3)] if all_valid else [(6, 3)])
+    assert calls == [(int(valid.sum()), 1)]
     assert len(loads) == 1
-    for sample, flags in enumerate(valid.tolist()):
-        if not any(flags):
-            continue
-        primary = views[sample][flags.index(True)].mean()
-        expected_views = torch.stack([views[sample][v].mean() if flag else primary for v, flag in enumerate(flags)])
-        expected = expected_views + expected_views.mean()
-        for view, flag in enumerate(flags):
-            if flag:
-                torch.testing.assert_close(result[4][sample, view], expected[view].expand(273, 2048))
     for sample in range(len(valid)):
         expected, expected_mask = teacher.features([views[sample]], valid[sample:sample + 1], torch.device("cpu"))
         torch.testing.assert_close(result[4][sample:sample + 1], expected[4])

@@ -12,7 +12,7 @@ def test_3d_receives_text_only_through_visual_states_in_later_layers():
     future = Future3DExpert(10, 20, 3, 2, 8, 8).eval()
     obs, text, valid, rgb, motion, rt, mt = inputs()
     text.requires_grad_()
-    goal_valid = torch.ones(2, 3, dtype=torch.bool)
+    goal_valid = torch.ones(2, 1, dtype=torch.bool)
 
     def run(context):
         states, experts, _, _ = flow.prepare_states(obs, context, valid, rgb, motion, rt, mt)
@@ -32,13 +32,13 @@ def test_3d_receives_text_only_through_visual_states_in_later_layers():
 
 def test_slot_noise_training_matches_wsa_default_and_resamples():
     future = Future3DExpert(10, 20, 3, 2, 8, 8)
-    view_valid = torch.tensor([[True, True, False], [True, False, False]])
+    view_valid = torch.tensor([[True], [False]])
     torch.manual_seed(27)
     rng = torch.random.get_rng_state()
-    expected_noise = torch.randn(2, 819, 10)
+    expected_noise = torch.randn(2, 273, 10)
     torch.random.set_rng_state(rng)
     first = future.prepare(2, view_valid, num_train_timesteps=1000)
-    positions = torch.arange(819, dtype=torch.float32)
+    positions = torch.arange(273, dtype=torch.float32)
     slots = sinusoidal_embedding_1d(10, positions)[None]
     torch.testing.assert_close(first.tokens, slots * 0.5 + expected_noise * 0.25, rtol=0, atol=0)
     torch.testing.assert_close(first.valid, view_valid.repeat_interleave(273, 1))
@@ -53,14 +53,14 @@ def test_slot_noise_training_matches_wsa_default_and_resamples():
 @pytest.mark.parametrize("training", [True, False])
 def test_slot_noise_fixed_inference_matches_wsa_and_preserves_rng(dtype, training):
     future = Future3DExpert(10, 20, 3, 2, 8, 8).to(dtype=dtype).train(training)
-    view_valid = torch.ones(2, 3, dtype=torch.bool)
+    view_valid = torch.ones(2, 1, dtype=torch.bool)
     rng = torch.random.get_rng_state().clone()
     with torch.no_grad():
         first = future.prepare(2, view_valid, num_train_timesteps=1000)
         second = future.prepare(2, view_valid, num_train_timesteps=1000)
     torch.testing.assert_close(torch.random.get_rng_state(), rng, rtol=0, atol=0)
-    fixed_noise = torch.empty(1, 819, 10).normal_(generator=torch.Generator().manual_seed(0)).to(dtype)
-    slots = sinusoidal_embedding_1d(10, torch.arange(819, dtype=torch.float32))[None].to(dtype)
+    fixed_noise = torch.empty(1, 273, 10).normal_(generator=torch.Generator().manual_seed(0)).to(dtype)
+    slots = sinusoidal_embedding_1d(10, torch.arange(273, dtype=torch.float32))[None].to(dtype)
     torch.testing.assert_close(first.tokens, (slots * 0.5 + fixed_noise * 0.25).expand(2, -1, -1), rtol=0, atol=0)
     torch.testing.assert_close(first.tokens, second.tokens, rtol=0, atol=0)
     if not training:
@@ -80,7 +80,7 @@ def test_slot_noise_time_modulation_uses_constant_sigma(num_train_timesteps):
     recorded = []
     future.time_embedding.register_forward_pre_hook(lambda module, args: recorded.append(args[0].detach()))
     flow.velocity(obs, text, valid, rgb, motion, rt, mt, future_3d=future,
-                  goal_view_valid=torch.ones(2, 3, dtype=torch.bool))
+                  goal_view_valid=torch.ones(2, 1, dtype=torch.bool))
     assert len(recorded) == 1
     expected = sinusoidal_embedding_1d(8, torch.full((2,), num_train_timesteps * 0.5))
     torch.testing.assert_close(recorded[0], expected, rtol=0, atol=0)
@@ -91,13 +91,13 @@ def test_slot_noise_state_roundtrip_and_old_learned_query_rejection():
     restored = Future3DExpert(10, 20, 3, 2, 8, 8).eval()
     state = future.state_dict()
     restored.load_state_dict(state, strict=True)
-    view_valid = torch.ones(1, 3, dtype=torch.bool)
+    view_valid = torch.ones(1, 1, dtype=torch.bool)
     original = future.prepare(1, view_valid, num_train_timesteps=1000)
     reloaded = restored.prepare(1, view_valid, num_train_timesteps=1000)
     torch.testing.assert_close(original.tokens, reloaded.tokens, rtol=0, atol=0)
     assert not {id(buffer) for buffer in future.buffers()} & {id(param) for param in future.parameters()}
     with pytest.raises(RuntimeError, match="Unexpected key.*query_tokens"):
-        restored.load_state_dict({**state, "query_tokens": torch.zeros(1, 819, 10)}, strict=True)
+        restored.load_state_dict({**state, "query_tokens": torch.zeros(1, 273, 10)}, strict=True)
 
 
 def test_slot_positional_encoding_rejects_odd_hidden_width():
@@ -146,9 +146,9 @@ def test_teacher_preprocessing_rejects_bad_pixels(pixel):
 def test_teacher_uses_native_fixed_tokens_without_feature_resampling(monkeypatch):
     from types import SimpleNamespace
     teacher = OmegaTeacher("unused", layers=(4, 11), dtype=torch.float32)
-    views = [torch.zeros(3, 80, 160), torch.full((3, 16, 16), float("nan")), torch.zeros(3, 100, 100)]
-    expected_images = preprocess_omega_views([views[0], views[0], views[2]])
-    native = torch.arange(3 * 273 * 2048, dtype=torch.float32).reshape(1, 3, 273, 2048)
+    views = [[torch.zeros(3, 80, 160)], [torch.full((3, 16, 16), float("nan"))]]
+    expected_images = preprocess_omega_views(views[0])
+    native = torch.arange(273 * 2048, dtype=torch.float32).reshape(1, 1, 273, 2048)
     calls = []
 
     def aggregator(images):
@@ -160,13 +160,13 @@ def test_teacher_uses_native_fixed_tokens_without_feature_resampling(monkeypatch
 
     teacher.model = SimpleNamespace(aggregator=aggregator)
     monkeypatch.setattr(teacher, "_load", lambda device: None)
-    targets, valid = teacher.features([views], torch.tensor([[True, False, True]]), torch.device("cpu"))
-    assert calls == [torch.Size([1, 3, 3, 256, 256])]
+    targets, valid = teacher.features(views, torch.tensor([[True], [False]]), torch.device("cpu"))
+    assert calls == [torch.Size([1, 1, 3, 256, 256])]
     for layer, expected in [(4, native), (11, native + 11)]:
-        torch.testing.assert_close(targets[layer][:, [0, 2]], expected[:, [0, 2]], atol=0, rtol=0)
-        assert not targets[layer][:, 1].any() and not targets[layer].requires_grad
-    assert valid.dtype == torch.bool and valid[0, [0, 2]].all()
-    assert not valid[:, 1].any()
+        torch.testing.assert_close(targets[layer][:1], expected, atol=0, rtol=0)
+        assert not targets[layer][1].any() and not targets[layer].requires_grad
+    assert valid.dtype == torch.bool and valid[0].all()
+    assert not valid[1].any()
     student = {layer: torch.randn_like(value, requires_grad=True) for layer, value in targets.items()}
     loss, _ = geometric_feature_loss(student, targets, valid)
     loss.backward()
@@ -180,13 +180,13 @@ def test_teacher_uses_native_fixed_tokens_without_feature_resampling(monkeypatch
 def test_teacher_rejects_wrong_fixed_sequence_or_nonfinite_features(monkeypatch, tokens, dim, start, bad_value):
     from types import SimpleNamespace
     teacher = OmegaTeacher("unused", layers=(4,), dtype=torch.float32)
-    feature = torch.ones(1, 3, tokens, dim)
+    feature = torch.ones(1, 1, tokens, dim)
     if bad_value:
         feature[..., 0, 0] = float("nan")
     teacher.model = SimpleNamespace(aggregator=lambda images: ({4: feature}, start))
     monkeypatch.setattr(teacher, "_load", lambda device: None)
     with pytest.raises(FloatingPointError if bad_value else ValueError):
-        teacher.features([[torch.zeros(3, 80, 160)] * 3], torch.tensor([[True, False, False]]), torch.device("cpu"))
+        teacher.features([[torch.zeros(3, 80, 160)]], torch.tensor([[True]]), torch.device("cpu"))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -198,15 +198,15 @@ def test_student_joint_states_backward(dtype):
     # never accepted by prepare_states or Future3DExpert.prepare.
     with torch.autocast("cpu", dtype=dtype, enabled=dtype != torch.float32):
         states, experts, _, _ = flow.prepare_states(obs, text, valid, rgb, motion, rt * 0, mt * 0)
-        states["G"] = future.prepare(2, torch.tensor([[True, True, True], [True, False, False]]),
+        states["G"] = future.prepare(2, torch.tensor([[True], [False]]),
                                       num_train_timesteps=flow.scheduler.num_train_timesteps)
         experts["G"] = future
         _, captured = flow.mot(states, experts, capture_layers=future.student_layers)
         predicted = future.project(captured)
-    assert all(value.shape == (2, 3, 273, 20) for value in predicted.values())
+    assert all(value.shape == (2, 1, 273, 20) for value in predicted.values())
     targets = {layer: torch.randn_like(value) for layer, value in predicted.items()}
-    supervision = torch.ones(2, 3, 273, dtype=torch.bool)
-    supervision[1, 1:] = False
+    supervision = torch.ones(2, 1, 273, dtype=torch.bool)
+    supervision[1] = False
     loss, metrics = geometric_feature_loss(predicted, targets, supervision)
     loss.backward()
     assert "query_tokens" not in dict(future.named_parameters())
@@ -220,9 +220,9 @@ def test_student_joint_states_backward(dtype):
 def test_missing_teacher_views_do_not_load_model_or_consume_rng():
     teacher = OmegaTeacher("")
     before = torch.random.get_rng_state().clone()
-    targets, valid = teacher.features([[torch.zeros(3, 16, 16)] * 3], torch.zeros(1, 3, dtype=torch.bool), torch.device("cpu"))
+    targets, valid = teacher.features([[torch.zeros(3, 16, 16)]], torch.zeros(1, 1, dtype=torch.bool), torch.device("cpu"))
     assert teacher.model is None and not valid.any()
-    assert all(value.shape == (1, 3, 273, 2048) for value in targets.values())
+    assert all(value.shape == (1, 1, 273, 2048) for value in targets.values())
     torch.testing.assert_close(before, torch.random.get_rng_state(), atol=0, rtol=0)
 
 
@@ -232,7 +232,7 @@ def test_3d_does_not_change_rgb_motion_outputs():
     states, experts, _, _ = flow.prepare_states(obs, text, valid, rgb, motion, rt, mt)
     before, _ = flow.mot(states, experts)
     future = Future3DExpert(hidden_dim=10, ffn_dim=20, layers=3, heads=2, head_dim=8, freq_dim=8, output_dim=20)
-    states["G"] = future.prepare(2, torch.ones(2, 3, dtype=torch.bool),
+    states["G"] = future.prepare(2, torch.ones(2, 1, dtype=torch.bool),
                                   num_train_timesteps=flow.scheduler.num_train_timesteps)
     experts["G"] = future
     after, _ = flow.mot(states, experts)
@@ -247,7 +247,7 @@ def test_3d_cannot_read_motion_placeholder():
 
     def run(value):
         states, experts, _, _ = flow.prepare_states(obs, text, valid, rgb, value, rt, mt)
-        states["G"] = future.prepare(2, torch.ones(2, 3, dtype=torch.bool),
+        states["G"] = future.prepare(2, torch.ones(2, 1, dtype=torch.bool),
                                       num_train_timesteps=flow.scheduler.num_train_timesteps)
         experts["G"] = future
         tokens, _ = flow.mot(states, experts)
@@ -280,7 +280,7 @@ def test_joint_sampler_predicts_3d_in_each_step_without_extra_forward():
         rgb, motion, features = flow.sample_latents(
             obs, text, valid, rgb_shape=(2, 4, 9, 4, 4), motion_shape=(2, 4, 9, 2, 2),
             motion_placeholder=torch.zeros(2, 4, 1, 2, 2), steps=2, seed=9,
-            future_3d=future, goal_view_valid=torch.ones(2, 3, dtype=torch.bool), return_features=True)
+            future_3d=future, goal_view_valid=torch.ones(2, 1, dtype=torch.bool), return_features=True)
         expected = future.project(captures[-1])
     assert len(captures) == 2
     assert rgb.shape == (2, 4, 9, 4, 4) and motion.shape == (2, 4, 9, 2, 2)

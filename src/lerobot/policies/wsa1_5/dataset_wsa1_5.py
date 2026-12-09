@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,9 +21,10 @@ from torch.utils.data._utils.collate import default_collate
 
 from lerobot.dataset_schemas import get_registry, get_schema
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.datasets.retarget_actions import HEAD_EEF_MASK, action_offsets, retarget_idle_bounds
-from lerobot.transforms.core import DeltaActionTransformFn, NormalizeTransformFn
+from lerobot.datasets.retarget_actions import action_offsets, retarget_idle_bounds
+from lerobot.transforms.core import NormalizeTransformFn
 
+from .action_geometry import action_stats_metadata, eef_from_xyzw, eef_to_xyzw, transform_action
 from .configuration_wsa1_5 import WSA1_5DatasetConfig
 from .text_embeddings import PROMPT_PREFIX, PROMPT_VERSION, TextEmbeddingCache
 from .utils.temporal import history_indices
@@ -143,28 +144,24 @@ def control_mode(schema):
     return modes[schema.action_mode]
 
 
-def action_prompt(task, mode, action_mode, *, annotation=None, subtask=None, embodiment=None):
+def action_prompt(task, mode, action_mode, *, annotation=None, subtask=None):
     if not isinstance(task, str) or not task.strip():
         raise ValueError("Action prompt requires an actual task instruction")
     text = condition_text({**(annotation or {}), "task_instruction": task}, subtask)
-    return _action_condition(text, mode, action_mode, embodiment)
+    return _action_condition(text, mode, action_mode)
 
 
-def _action_condition(text, mode, action_mode, embodiment=None):
+def _action_condition(text, mode, action_mode):
     if mode not in {"joint", "endpose_effector", "joint_and_endpose_effector"} or action_mode not in {"abs", "delta"}:
         raise ValueError("Invalid control/action mode")
-    if embodiment is not None:
-        if not isinstance(embodiment, str) or not embodiment.strip():
-            raise ValueError("Action conditioning requires a nonempty embodiment name")
-        text += f"\nRobot Embodiment: {embodiment}"
     return f"{text}\nControl Mode: {mode}\nAction Mode: {action_mode}"
 
 
 def _reorder(value, spec, dim):
     if spec is None:
-        if value.shape[-1] != dim:
-            raise ValueError(f"Schema vector dimension {value.shape[-1]} != configured {dim}")
-        return value
+        if value.shape[-1] > dim:
+            raise ValueError(f"Schema vector dimension {value.shape[-1]} exceeds configured {dim}")
+        return F.pad(value, (0, dim - value.shape[-1]))
     out = value.new_zeros(*value.shape[:-1], dim)
     used = set()
     for lo, hi, start, end in spec:
@@ -180,8 +177,12 @@ def _reorder(value, spec, dim):
 class ActionCodec:
     """Use schema mappings and the stats already selected by the dataset factory."""
     def __init__(self, meta, config, *, schema=None):
-        self.schema = (schema or get_schema(meta.robot_type)).for_action_space(config.action_space)
-        self.embodiment_name = self.schema.embodiment_name or self.schema.robot_type
+        if schema is None:
+            schema = get_schema(meta.robot_type)
+            keys = schema.get_state_keys() + schema.get_action_keys()
+            if any(key in meta.features for key in keys):
+                schema = schema.for_action_space("unified72")
+        self.schema = schema
         self.control_mode = control_mode(self.schema)
         self.config = config
         self.state_keys, self.action_keys = self.schema.get_state_keys(), self.schema.get_action_keys()
@@ -191,9 +192,12 @@ class ActionCodec:
         self.has_action = all(present)
         self.has_state = all(key in meta.features for key in self.state_keys)
         if self.schema.robot_type == "robotwin" and not (self.has_action and self.has_state):
-            raise ValueError(f"RoboTwin {config.action_space} requires {self.state_keys + self.action_keys}")
+            raise ValueError(f"RoboTwin requires {self.state_keys + self.action_keys}")
         if self.has_action and not self.has_state:
             raise ValueError("Action supervision requires the current state features declared by the schema")
+        if (self.has_action and config.action_mode == "delta" and self.control_mode == "endpose_effector"
+                and not self.schema.eef_quaternion_order):
+            raise ValueError(f"{self.schema.robot_type}: EEF delta requires a declared quaternion layout")
         self.stats = {}
         if not self.has_state and not self.has_action:
             return  # Masked placeholders for world-only sources in a mixed dataset.
@@ -204,6 +208,10 @@ class ActionCodec:
                 raise ValueError(f"State/action source {key} must be a vector feature")
             if self.schema.robot_type == "robotwin" and dim[0] != (16 if key.endswith(".endpose") else 14):
                 raise ValueError(f"Invalid RoboTwin feature size for {key}: {dim}")
+            if key in self.action_keys:
+                metadata = action_stats_metadata(self.schema, config.action_mode)
+                if any(stats[key].get(name) != value for name, value in metadata.items()):
+                    raise ValueError(f"{self.schema.robot_type}: recompute WSA1.5 statistics for {key} ({metadata})")
             entry = {name: np.asarray(stats[key][name], dtype=np.float32) for name in ["mean", "std"]}
             if (any(value.shape != tuple(dim) or not np.isfinite(value).all() for value in entry.values())
                     or (entry["std"] < 0).any()):
@@ -211,52 +219,52 @@ class ActionCodec:
             self.stats[key] = entry
         self.normalize_state = NormalizeTransformFn(selected_keys=self.state_keys, mode="mean_std", norm_stats=self.stats)
         self.normalize_action = NormalizeTransformFn(selected_keys=self.action_keys, mode="mean_std", norm_stats=self.stats)
-        state_size = sum(meta.features[k]["shape"][0] for k in self.state_keys)
-        self.delta = self.schema.action_mask
-        self.delta_transform = DeltaActionTransformFn(mask=self.delta, mapping=self.schema.feature_mapping,
-                                                       robot_type=meta.robot_type)
+        self.state_sizes = [meta.features[k]["shape"][0] for k in self.state_keys]
+        state_size = sum(self.state_sizes)
+        _reorder(torch.zeros(state_size), self.schema.state_reorder, config.max_state_dim)
         if self.has_action:
-            action_size = sum(meta.features[k]["shape"][0] for k in self.action_keys)
-            if config.action_mode == "delta" and (self.delta.numel() != action_size or state_size != action_size):
-                raise ValueError("Delta action requires an explicit schema mask and aligned state/action coordinates")
             self.action_sizes = [meta.features[k]["shape"][0] for k in self.action_keys]
-        _reorder(torch.zeros(state_size), self.schema.state_reorder, config.state_dim)
-        if self.has_action:
-            _reorder(torch.zeros(action_size), self.schema.action_reorder, config.action_dim)
+            self.action_size = sum(self.action_sizes)
+            if config.action_mode == "delta" and (self.schema.action_mask.numel() != self.action_size
+                                                  or state_size != self.action_size):
+                raise ValueError("Delta action requires an explicit schema mask and aligned state/action coordinates")
+            self.action_dims_valid = _reorder(torch.ones(self.action_size, dtype=torch.bool),
+                                              self.schema.action_reorder, config.max_action_dim)
+            self.action_inverse = ([(lo, hi, start, end) for start, end, lo, hi in self.schema.action_reorder]
+                                   if self.schema.action_reorder is not None else None)
 
     def encode(self, state, action=None):
         cfg = self.config
         raw = torch.cat([torch.as_tensor(state[k], dtype=torch.float32) for k in self.state_keys], -1)
         if raw.ndim != 1 or not torch.isfinite(raw).all():
             raise ValueError("Current state must be a finite vector")
-        normalized_state = self.normalize_state({key: torch.as_tensor(state[key], dtype=torch.float32)
-                                           for key in self.state_keys})
+        raw = eef_to_xyzw(raw, self.schema.eef_quaternion_order, self.schema.eef_quaternion_starts)
+        normalized_state = self.normalize_state(dict(zip(self.state_keys, raw.split(self.state_sizes), strict=True)))
         result = {"state": _reorder(torch.cat([normalized_state[k] for k in self.state_keys], -1),
-                                    self.schema.state_reorder, cfg.state_dim), "state_valid": torch.tensor(True)}
+                                    self.schema.state_reorder, cfg.max_state_dim), "state_valid": torch.tensor(True)}
         if action is None:
             return result
         values = {key: torch.as_tensor(action[key], dtype=torch.float32) for key in self.action_keys}
         chunk = torch.cat([values[k] for k in self.action_keys], -1)
         if chunk.ndim != 2 or not torch.isfinite(chunk).all():
             raise ValueError("Actions must be a finite [chunk,source_action_dim] tensor")
-        if cfg.action_mode == "delta":
-            data = {**values, **{k: torch.as_tensor(state[k], dtype=torch.float32) for k in self.state_keys}}
-            values = self.delta_transform(data)
-            values = {key: values[key] for key in self.action_keys}
-        norm = self.normalize_action(values)
+        chunk = eef_to_xyzw(chunk, self.schema.eef_quaternion_order, self.schema.eef_quaternion_starts)
+        chunk = transform_action(chunk, raw, self.schema, cfg.action_mode)
+        norm = self.normalize_action(dict(zip(self.action_keys, chunk.split(self.action_sizes, -1), strict=True)))
         result["action"] = _reorder(torch.cat([norm[k] for k in self.action_keys], -1),
-                                    self.schema.action_reorder, cfg.action_dim)
+                                    self.schema.action_reorder, cfg.max_action_dim)
         return result
 
     def decode(self, action, state):
-        """Return absolute actions in canonical schema order, in physical units."""
-        if action.shape[-1] != self.config.action_dim or not torch.isfinite(action).all():
+        """Return unpadded absolute actions in native source order and units."""
+        if action.shape[-1] != self.config.max_action_dim or not torch.isfinite(action).all():
             raise ValueError("Invalid normalized action chunk")
         mean = torch.cat([torch.from_numpy(self.stats[k]["mean"]) for k in self.action_keys])
         std = torch.cat([torch.from_numpy(self.stats[k]["std"]) + 1e-6 for k in self.action_keys])
-        mean = _reorder(mean, self.schema.action_reorder, self.config.action_dim).to(action)
-        std = _reorder(std, self.schema.action_reorder, self.config.action_dim).to(action)
-        out = action.float() * std + mean
+        native = (_reorder(action, self.action_inverse, self.action_size) if self.action_inverse is not None
+                  else action[..., :self.action_size])
+        out = native.float() * std.to(action.device) + mean.to(action.device)
+        raw = None
         if self.config.action_mode == "delta":
             raw = torch.cat([torch.as_tensor(state[k], device=action.device, dtype=torch.float32)
                              for k in self.state_keys], -1)
@@ -264,9 +272,9 @@ class ActionCodec:
                 raw = raw[None]
             if raw.shape[:-1] != action.shape[:-2] or not torch.isfinite(raw).all():
                 raise ValueError("Raw current state batch must match the action batch exactly")
-            offset = _reorder(raw * self.delta.to(raw.device), self.schema.action_reorder, self.config.action_dim)
-            out = out + offset.unsqueeze(-2)
-        return out
+            raw = eef_to_xyzw(raw, self.schema.eef_quaternion_order, self.schema.eef_quaternion_starts)
+        out = transform_action(out, raw, self.schema, self.config.action_mode, inverse=True)
+        return eef_from_xyzw(out, self.schema.eef_quaternion_order, self.schema.eef_quaternion_starts)
 
 
 class LoadedEpisodeMetadata:
@@ -308,26 +316,36 @@ class WSA1_5Dataset(Dataset):
         self.action_config = action_config
         self.action_codec = None
         self.retarget_source = None
+        self.head_codec = None
         if action_config is not None:
             if config.action_mode != action_config.action_mode:
                 raise ValueError("dataset.action_mode and policy.action_mode must match")
             if (Path(base.root) / "meta/annotations/action.parquet").is_file():
-                from lerobot.datasets.retarget_actions import RetargetActionSource
+                from lerobot.datasets.retarget_actions import HumanEEFActionSource, WSA_HEAD_SCHEMA
 
-                if (action_config.action_space != "unified72" or not action_config.load_text_encoder
-                        or text_embedding_shape is not None):
-                    raise ValueError("Retarget training requires action_space=unified72 and load_text_encoder=true")
                 if not config.retarget_stats_dir:
-                    raise ValueError("Provide dataset.retarget_stats_dir for per-embodiment normalization")
-                self.retarget_source = RetargetActionSource(
+                    raise ValueError("Provide dataset.retarget_stats_dir for human EEF normalization")
+                self.retarget_source = HumanEEFActionSource(
                     base.root, action_config.action_chunk_size, stride=action_config.action_frame_stride,
-                    embodiments=config.embodiments or None, action_mode=action_config.action_mode,
-                    active_head=action_config.active_head, idle_motion_threshold=config.idle_motion_threshold,
+                    action_mode=action_config.action_mode,
+                    idle_motion_threshold=config.idle_motion_threshold,
                     idle_rotation_threshold=config.idle_rotation_threshold,
                     stats_dir=config.retarget_stats_dir, row_group_cache_size=config.annotation_row_group_cache_size)
-                self.retarget_codecs = {}
-                for body in self.retarget_source.active_bodies:
-                    self.retarget_codecs[body] = self._retarget_codec(body)
+                source = self.retarget_source
+                if source.valid_anchors.any():
+                    keys = ("observation.state", "action")
+                    meta = SimpleNamespace(robot_type=source.schema.robot_type,
+                                           features={key: {"shape": [source.spec.dim]} for key in keys},
+                                           stats=source.stats)
+                    self.action_codec = ActionCodec(meta, action_config, schema=source.schema)
+                    if source.head_stats is not None:
+                        head_dim = source.head_spec.dim
+                        head_meta = SimpleNamespace(robot_type=WSA_HEAD_SCHEMA.robot_type,
+                                                    features={key: {"shape": [head_dim]} for key in keys},
+                                                    stats=source.head_stats)
+                        head_config = SimpleNamespace(action_mode=action_config.action_mode,
+                                                      max_state_dim=head_dim, max_action_dim=head_dim)
+                        self.head_codec = ActionCodec(head_meta, head_config, schema=WSA_HEAD_SCHEMA)
             else:
                 self.action_codec = ActionCodec(base.meta, action_config)
         if type(include_3d_targets) is not bool:
@@ -337,7 +355,7 @@ class WSA1_5Dataset(Dataset):
         self.meta = base.meta
         self.root = Path(base.root)
         base._ensure_hf_dataset_loaded()
-        if self.action_codec is not None and self.action_codec.has_action:
+        if self.retarget_source is None and self.action_codec is not None and self.action_codec.has_action:
             action_table = base.hf_dataset.select_columns(self.action_codec.action_keys).with_format("arrow")[:]
             if any(column.null_count for column in action_table.columns) and not action_table.drop_null().num_rows:
                 raise ValueError("Source declares action features but has no valid action rows; mark world-only sources explicitly")
@@ -368,15 +386,17 @@ class WSA1_5Dataset(Dataset):
         if len(np.unique(episode_ids)) != len(episode_ids):
             raise ValueError("Episode rows are not contiguous")
         self.meta = LoadedEpisodeMetadata(base.meta, episode_ids, self.episode_starts, self.episode_ends)
+        schema = get_schema(base.meta.robot_type) if base.meta.robot_type in get_registry().list_available() else None
         if config.view_keys:
             self.view_keys = list(config.view_keys)
             absent = [key for key in self.view_keys if key and key not in self.meta.features]
             if absent:
                 raise ValueError(f"Explicit RGB keys absent from schema: {absent}; use an empty slot for a missing view")
+            if schema is not None and schema.image_mapping.get(self.view_keys[0]) != config.view_names[0]:
+                raise ValueError(f"{self.repo_id}: WSA1.5 requires the schema's image0 camera")
         else:
-            if base.meta.robot_type not in get_registry().list_available():
+            if schema is None:
                 raise ValueError(f"Unknown robot_type {base.meta.robot_type!r}; specify ordered view_keys instead of a default mapping")
-            schema = get_schema(base.meta.robot_type)
             self.view_keys = []
             for name in config.view_names:
                 candidates = [source for source, target in schema.image_mapping.items()
@@ -384,14 +404,13 @@ class WSA1_5Dataset(Dataset):
                 if len(candidates) > 1:
                     raise ValueError(f"Ambiguous RGB slot {name}: {candidates}; specify view_keys")
                 self.view_keys.append(candidates[0] if candidates else "")
-        if not any(key and key in self.meta.features for key in self.view_keys):
-            raise ValueError("WSA requires at least one declared RGB observation view")
+        if not self.view_keys[0]:
+            raise ValueError(f"{self.repo_id}: WSA1.5 requires the main image0 camera")
         for key in self.view_keys:
             if key and key in base.meta.features and base.meta.features[key]["dtype"] != "video":
                 raise ValueError(f"WSA V3 adapter expects a video feature for {key}")
         sidecar_path = self.root / config.sidecar_file
-        annotations = ({} if action_config is not None and not config.use_subtask
-                       else load_sidecar_annotations(sidecar_path))
+        annotations = load_sidecar_annotations(sidecar_path)
         self.sidecar_digest = hashlib.sha256(sidecar_path.read_bytes() if sidecar_path.exists() else b"").hexdigest()
         self.segments = []
         self._build_segments(annotations)
@@ -430,7 +449,8 @@ class WSA1_5Dataset(Dataset):
         if self.retarget_source is not None:
             self.annotation_rows = self.retarget_source.rows_for_base(base)
             rows = self.annotation_rows[self.sample_indices]
-            eligible = (rows >= 0) & (self.retarget_source.candidate_masks[rows] != 0)
+            eligible = rows >= 0
+            eligible[eligible] = self.retarget_source.valid_anchors[rows[eligible]]
             self.sample_indices = self.sample_indices[eligible]
             self.segment_for_sample = self.segment_for_sample[eligible]
         if self.idle_bounds is not None or self.retarget_source is not None:
@@ -438,7 +458,7 @@ class WSA1_5Dataset(Dataset):
         self.text_embeddings = None
         if text_embedding_shape is not None:
             self.text_embeddings = TextEmbeddingCache(self.root / config.text_embedding_dir, *text_embedding_shape)
-            self.text_embeddings.require(segment.text for segment in self.segments)
+            self.text_embeddings.require(self.segments[index].text for index in np.unique(self.segment_for_sample))
         self.delta_indices = {config.motion_key: [i * config.frame_stride for i in range(1, config.future_frames + 1)]}
         self._motion_reads = 0
         logging.info("[WSA data] repo=%s samples=%d views=%s sidecar_sha256=%s",
@@ -518,11 +538,11 @@ class WSA1_5Dataset(Dataset):
     def _condition_text(self, annotation, subtask=None):
         if not self.config.use_subtask:
             subtask = None
-        if self.action_config is None or self.retarget_source is not None:
+        if self.action_config is None:
             return condition_text(annotation, subtask)
-        return action_prompt(annotation["task_instruction"], self.action_codec.control_mode,
-                             self.action_config.action_mode, annotation=annotation, subtask=subtask,
-                             embodiment=self.action_codec.embodiment_name if self.action_config.action_space == "unified72" else None)
+        schema = self.retarget_source.schema if self.retarget_source is not None else self.action_codec.schema
+        return action_prompt(annotation["task_instruction"], control_mode(schema),
+                             self.action_config.action_mode, annotation=annotation, subtask=subtask)
 
     def _add_segment(self, segment):
         self.segments.append(segment)
@@ -537,7 +557,13 @@ class WSA1_5Dataset(Dataset):
 
     @property
     def checkpoint_stats(self):
-        return self.retarget_source.stats if self.retarget_source is not None else self.base.meta.stats.copy()
+        if self.retarget_source is not None:
+            source = self.retarget_source
+            stats = {key: value for key, value in source.stats.items() if key != "training"}
+            if source.head_stats is not None:
+                stats[source.head_spec.name] = {key: value for key, value in source.head_stats.items() if key != "training"}
+            return stats
+        return self.base.meta.stats.copy()
 
     def __len__(self):
         return self.num_frames
@@ -577,33 +603,33 @@ class WSA1_5Dataset(Dataset):
         except (OSError, RuntimeError, ValueError, AssertionError) as error:
             raise RuntimeError(f"WSA video decode failed: ep={ep} key={key} path={path}") from error
 
-    def __getitem__(self, index):
-        idx = int(self.sample_indices[index])
-        segment = self.segments[self.segment_for_sample[index]]
+    def _future_window(self, idx, episode):
         # Use loaded-table episode offsets, including when the base dataset filters episodes.
-        query_indices, padding = LeRobotDataset._get_query_indices(self, idx, segment.episode)
+        query_indices, padding = LeRobotDataset._get_query_indices(self, idx, episode)
         future_indices = query_indices[self.config.motion_key]
         valid_time = ~padding[f"{self.config.motion_key}_is_pad"]
-        entry = self.meta.episodes[segment.episode]
+        entry = self.meta.episodes[episode]
         first, stop = entry["dataset_from_index"], entry["dataset_to_index"]
-        if self.idle_bounds is not None and segment.episode in self.idle_bounds:
-            first, stop = self.idle_bounds[segment.episode]
+        if self.idle_bounds is not None and episode in self.idle_bounds:
+            first, stop = self.idle_bounds[episode]
             future_indices = np.asarray(future_indices)
             valid_time &= torch.from_numpy(future_indices < stop)
             future_indices = np.minimum(future_indices, stop - 1)
+        return future_indices, valid_time, first
+
+    def __getitem__(self, index):
+        idx = int(self.sample_indices[index])
+        segment = self.segments[self.segment_for_sample[index]]
+        future_indices, valid_time, first = self._future_window(idx, segment.episode)
         future_ts = self.timestamps[future_indices]
         all_ts = np.concatenate(([self.timestamps[idx]], future_ts))
-        need_goal = self.include_3d_targets and (segment.metadata_valid or self.config.allow_endframe_3d)
-        goal_index = min(segment.last, stop - 1) if segment.metadata_valid else stop - 1
+        goal_index = future_indices[-1]
         history_count = 0
         if self.action_config is not None:
             cfg = self.action_config
             history, history_valid = history_indices(idx - first, cfg.num_history_frame, cfg.history_frame_stride)
             history_count = cfg.num_history_frame
             all_ts = np.concatenate((all_ts, self.timestamps[first + history[:-1]]))
-        goal_in_window = need_goal and goal_index <= future_indices[-1]
-        if goal_in_window:
-            all_ts = np.concatenate((all_ts, [self.timestamps[goal_index]]))
         views, view_valid = zip(*(self._decode(key, all_ts, segment.episode) for key in self.view_keys), strict=True)
         augment_params = None
         if self.augmentation_config is not None:
@@ -631,22 +657,9 @@ class WSA1_5Dataset(Dataset):
             "motion_valid": motion_valid,
         }
         if self.include_3d_targets:
-            if goal_in_window:
-                goal_views = [view[-1].clone() for view in views]
-                goal_valid = [bool(mask[-1]) for mask in view_valid]
-            elif need_goal:
-                goals = [self._decode(key, [self.timestamps[goal_index]], segment.episode) for key in self.view_keys]
-                if augment_params is not None:
-                    frames, masks = zip(*goals, strict=True)
-                    goals = list(zip(self._augment_views(frames, masks, augment_params), masks, strict=True))
-                goal_views = [frames[0].clone() for frames, _ in goals]
-                goal_valid = [bool(mask[0]) for _, mask in goals]
-            else:
-                goal_views = [torch.zeros_like(view[0]) for view in views]
-                goal_valid = [False] * 3
             targets.update({
-                "goal_rgb_views": goal_views,  # Compact raw [0,1] frames, not views of a video storage.
-                "goal_view_valid": torch.tensor(goal_valid),
+                "goal_rgb_views": [views[0][window_length - 1].clone()],
+                "goal_view_valid": view_valid[0][window_length - 1:window_length] & valid_time[-1],
             })
         condition = build_inference_condition(normalized[0], segment.text, observed_valid=pixels_valid[0])
         if self.action_config is not None:
@@ -681,35 +694,32 @@ class WSA1_5Dataset(Dataset):
         if self.retarget_source is not None:
             source = self.retarget_source
             row = self.annotation_rows[idx]
-            candidates = source.candidates(row)
-            body = candidates[torch.randint(len(candidates), ()).item()]
-            codec = self.retarget_codecs[body]
-            raw_state, raw_action = source.read_window(body, row)
-            if source.head_spec is not None:
-                head, head_valid = source.read_head_window(row)
-                raw_state = np.concatenate((raw_state, head[0]))
-                raw_action = np.concatenate((raw_action, head[1:]), axis=-1)
+            raw_state, raw_action = source.read_window(row)
             encoded = codec.encode({"observation.state": raw_state}, {"action": raw_action})
-            dims = _reorder(torch.ones(len(raw_state)), codec.schema.action_reorder, cfg.action_dim).bool()
-            mask = dims[None].expand(cfg.action_chunk_size, -1).clone()
+            mask = codec.action_dims_valid[None].expand(cfg.action_chunk_size, -1).clone()
             action = encoded.pop("action")
             if source.head_spec is not None:
-                head_slice = slice(-source.head_spec.dim, None)
-                mask[:, head_slice] &= torch.from_numpy(head_valid[0] & head_valid[1:])[:, None]
-                action.masked_fill_(~mask, 0)
-                if not head_valid[0]:
-                    encoded["state"][head_slice] = 0
+                poses, valid = source.read_head_window(row)
+                if valid[0]:
+                    steps = torch.from_numpy(valid[1:])
+                    if self.head_codec is None and steps.any():
+                        raise ValueError(f"{self.root}: missing active-head statistics for {source.head_spec.name}")
+                    if self.head_codec is not None:
+                        head = self.head_codec.encode({"observation.state": poses[0]},
+                                                      {"action": poses[1:][valid[1:]]} if steps.any() else None)
+                        encoded["state"][72:79] = head["state"]
+                        if steps.any():
+                            action[steps, 72:79] = head["action"]
+                            mask[steps, 72:79] = True
             targets.update(action=action, action_valid_mask=mask)
-            encoded["embodiment"] = source.names[body]
-            encoded["condition_text"] = _action_condition(segment.text, codec.control_mode, cfg.action_mode, codec.embodiment_name)
             return encoded
         entry = self.meta.episodes[segment.episode]
         requested = idx + action_offsets(cfg.action_chunk_size, cfg.action_frame_stride)
         valid = torch.from_numpy(requested < entry["dataset_to_index"])
         indices = np.minimum(requested, entry["dataset_to_index"] - 1)
-        action = torch.zeros(cfg.action_chunk_size, cfg.action_dim)
+        action = torch.zeros(cfg.action_chunk_size, cfg.max_action_dim)
         mask = torch.zeros_like(action, dtype=torch.bool)
-        state = {"state": torch.zeros(cfg.state_dim), "state_valid": torch.tensor(False)}
+        state = {"state": torch.zeros(cfg.max_state_dim), "state_valid": torch.tensor(False)}
         if codec.has_state:
             keys = codec.state_keys + (codec.action_keys if codec.has_action else [])
             table = self.base.hf_dataset.select_columns(keys).with_format("arrow")[idx:int(indices[-1]) + 1]
@@ -720,40 +730,18 @@ class WSA1_5Dataset(Dataset):
                 for step in range(cfg.action_chunk_size):
                     if any(raw_action[key][step] is None for key in codec.action_keys):
                         valid[step] = False
-                        for key, size in zip(codec.action_keys, codec.action_sizes, strict=True):
-                            raw_action[key][step] = [0.0] * size  # Explicitly masked missing label, never supervision.
+                raw_action = {key: [values[i] for i in valid.nonzero().flatten().tolist()]
+                              for key, values in raw_action.items()} if valid.any() else None
             state = codec.encode(raw_state, raw_action)
-            if codec.has_action:
-                action = state.pop("action")
-                dims = _reorder(torch.ones(sum(codec.action_sizes)), codec.schema.action_reorder, cfg.action_dim).bool()
-                mask = valid[:, None] & dims[None]
+            if raw_action is not None:
+                action[valid] = state.pop("action")
+                mask = valid[:, None] & codec.action_dims_valid[None]
         targets.update(action=action, action_valid_mask=mask)
-        if cfg.action_space == "unified72":
-            state["embodiment"] = codec.embodiment_name
         return state
-
-    def _retarget_codec(self, body):
-        source, cfg = self.retarget_source, self.action_config
-        spec, schema = source.specs[body], source.schemas[body]
-        dim, stats = spec.dim, source.stats[spec.name]
-        keys = ("observation.state", "action")
-        if source.head_spec is not None:
-            head = source.head_spec
-            slot = [dim, dim + head.dim, cfg.action_dim - head.dim, cfg.action_dim]
-            dim += head.dim
-            schema = replace(schema, state_dim=dim, action_dim=dim,
-                             action_mask_spec=[*schema.action_mask_spec, *HEAD_EEF_MASK],
-                             unified_action_reorder=[*schema.unified_action_reorder, slot],
-                             unified_state_reorder=[*schema.unified_state_reorder, slot])
-            head_stats = source.stats[head.name]
-            stats = {key: {stat: [*stats[key][stat], *head_stats[key][stat]] for stat in ("mean", "std")}
-                     for key in keys}
-        meta = SimpleNamespace(robot_type=schema.robot_type, features={key: {"shape": [dim]} for key in keys}, stats=stats)
-        return ActionCodec(meta, cfg, schema=schema)
 
 
 def wsa1_5_collate(samples):
-    """Native teacher view shapes may differ between cameras and datasets."""
+    """Keep the native main-view target sizes until Omega resizes them."""
     if not samples:
         raise ValueError("Cannot collate an empty WSA batch")
     target_keys = set(samples[0]["targets"])

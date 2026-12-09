@@ -1,7 +1,6 @@
 """独立未来帧脚本测试：真实 adapter、合成数据、假模型，不加载真实模型。"""
 import json
 import sys
-from dataclasses import replace
 from types import SimpleNamespace
 
 from PIL import Image
@@ -25,13 +24,12 @@ def test_dataset_inference_uses_only_current_rgb_and_checkpoint_frame_count(tmp_
     root = tmp_path / "dataset"
     dataset, seen = make_data(root, monkeypatch, future_frames=count, frame_stride=4)
     (root / "meta/info.json").write_text("{}", encoding="utf-8")
-    cfg = action_config(future_frames=count, enable_action=count == 8, lambda_rgb=1)
+    cfg = action_config(future_frames=count, enable_action=count == 8, lambda_rgb=1, enable_motion=False)
     data = dataset.config
     data.rgb_height, data.rgb_width = cfg.rgb_height, cfg.rgb_width
     data.motion_height, data.motion_width = cfg.motion_height, cfg.motion_width
     data.use_subtask = False
     if cfg.enable_action:
-        cfg = replace(cfg, action_space="unified72", state_dim=79, action_dim=79, active_head=True)
         data.use_external_stats = True
         data.external_stats_path = str(tmp_path / "missing_native_stats.json")
     omega = tmp_path / "omega.pt"
@@ -74,9 +72,16 @@ def test_dataset_inference_uses_only_current_rgb_and_checkpoint_frame_count(tmp_
                 1, count, 3, cfg.rgb_height, cfg.rgb_width)}
 
     monkeypatch.setattr(WSA1_5_Policy, "from_pretrained", lambda *args, **kwargs: Policy())
+    def goal_gt(reference, source, *args):
+        frame = source["frame_index"] + 4 * count
+        assert source["goal_reference_frame_index"] == (frame if frame < 40 else None)
+        assert reference[2].shape == (1, 1, 3, 256, 256)
+        return (None, None, None) if frame < 40 else None
+
+    monkeypatch.setattr(script, "load_goal_gt", goal_gt)
     monkeypatch.setattr(script, "load_depth_decoder", lambda *args: None)
     monkeypatch.setattr(script, "decode_goal_depth", lambda *args: (
-        torch.ones(3, 256, 256), torch.ones(3, 256, 256), torch.tensor([True, False, False])))
+        torch.ones(1, 256, 256), torch.ones(1, 256, 256), torch.tensor([True])))
     output = tmp_path / "prediction"
     command = ["infer_wsa1_5_future.py", "--checkpoint", str(checkpoint),
                "--dataset-root", str(tmp_path if selection == "parent" else root),
@@ -90,7 +95,7 @@ def test_dataset_inference_uses_only_current_rgb_and_checkpoint_frame_count(tmp_
         cache_file.rename(hidden)
         with pytest.raises(FileNotFoundError, match="--text-encoder-path") as exc_info:
             script.main()
-        assert prompt in str(exc_info.value)
+        assert repr(prompt) in str(exc_info.value)
         hidden.rename(cache_file)
         seen.clear()
     script.main()
@@ -116,7 +121,6 @@ def test_action_checkpoint_future_does_not_require_target_stats(tmp_path, monkey
     config, data = dataset.action_config, dataset.config
     data.rgb_height, data.rgb_width = config.rgb_height, config.rgb_width
     data.motion_height, data.motion_width = config.motion_height, config.motion_width
-    config = replace(config, action_space="unified72", state_dim=79, action_dim=79, active_head=True)
     data.external_stats_path = str(tmp_path / "missing_aloha_stats.json")
     checkpoint = tmp_path / "checkpoint"
     config.save_pretrained(checkpoint)

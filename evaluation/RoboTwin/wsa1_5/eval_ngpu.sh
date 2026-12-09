@@ -51,7 +51,6 @@ TEXT_ENCODER_PATH="${TEXT_ENCODER_PATH:-${WAN_MODEL_ROOT}/models_t5_umt5-xxl-enc
 TOKENIZER_PATH="${TOKENIZER_PATH:-${WAN_MODEL_ROOT}/google/umt5-xxl}"
 
 ACTION_MODE="${ACTION_MODE:-delta}"
-ACTION_SPACE="${ACTION_SPACE:-auto}"
 CONTROL="${CONTROL:-auto}"
 INFER_HORIZON="${INFER_HORIZON:-24}"
 INFERENCE_BACKEND="${INFERENCE_BACKEND:-standard}"
@@ -130,7 +129,6 @@ task_names=(
     "turn_switch"
 )
 
-case "$ACTION_SPACE" in auto|legacy|unified72) ;; *) echo "Invalid ACTION_SPACE: $ACTION_SPACE" >&2; exit 2 ;; esac
 case "$CONTROL" in auto|eef|joint) ;; *) echo "Invalid CONTROL: $CONTROL" >&2; exit 2 ;; esac
 if [[ "$CONTROL" != auto ]]; then
     OUTPUT_ROOT="$OUTPUT_ROOT/$CONTROL"
@@ -303,7 +301,7 @@ worker_loop() {
         echo "RUN  worker=${worker_idx} gpu=${gpu} task=${task_idx}:${task_name} existing=${existing_count}/${NUM_EPISODES} log=${log_file}"
 
         if CUDA_VISIBLE_DEVICES="${gpu}" \
-            ACTION_SPACE="${ACTION_SPACE}" CONTROL="${CONTROL}" \
+            CONTROL="${CONTROL}" \
             INFERENCE_BACKEND="${INFERENCE_BACKEND}" \
             bash "${SINGLE_EVAL_SCRIPT}" \
                 "${PRETRAINED_CKPT}" \
@@ -339,7 +337,6 @@ echo "GPUS              = ${GPUS}"
 echo "JOBS_PER_GPU      = ${JOBS_PER_GPU}"
 echo "TOTAL_WORKERS     = $((NUM_GPUS * JOBS_PER_GPU))"
 echo "ACTION_MODE       = ${ACTION_MODE}"
-echo "ACTION_SPACE      = ${ACTION_SPACE}"
 echo "CONTROL           = ${CONTROL}"
 echo "INFER_HORIZON     = ${INFER_HORIZON}"
 echo "INFERENCE_BACKEND = ${INFERENCE_BACKEND}"

@@ -63,6 +63,8 @@ class DatasetSchema:
     state_dim: Optional[int] = None
     action_dim: Optional[int] = None
     action_layout: list[dict[str, Any]] = field(default_factory=list)
+    eef_quaternion_order: Optional[str] = None  # Source order for xyz+quaternion(+gripper) arms.
+    eef_quaternion_starts: Optional[list[int]] = None
     unified_action_reorder: Optional[list[list[int]]] = None
     unified_state_reorder: Optional[list[list[int]]] = None
     unified_feature_mapping: dict[str, list[str]] = field(default_factory=dict)
@@ -158,6 +160,8 @@ class DatasetSchema:
             state_dim=self.state_dim or parent.state_dim,
             action_dim=self.action_dim or parent.action_dim,
             action_layout=self.action_layout or parent.action_layout,
+            eef_quaternion_order=self.eef_quaternion_order or parent.eef_quaternion_order,
+            eef_quaternion_starts=self.eef_quaternion_starts or parent.eef_quaternion_starts,
             unified_action_reorder=self.unified_action_reorder or parent.unified_action_reorder,
             unified_state_reorder=self.unified_state_reorder or parent.unified_state_reorder,
             unified_feature_mapping=self.unified_feature_mapping or parent.unified_feature_mapping,
@@ -206,6 +210,8 @@ class DatasetSchema:
             state_dim=config.get("state_dim"),
             action_dim=config.get("action_dim"),
             action_layout=config.get("action_layout", []),
+            eef_quaternion_order=config.get("eef_quaternion_order"),
+            eef_quaternion_starts=config.get("eef_quaternion_starts"),
             unified_action_reorder=config.get("unified_action_reorder"),
             unified_state_reorder=config.get("unified_state_reorder"),
             unified_feature_mapping=config.get("unified_feature_mapping", {}),
@@ -239,6 +245,10 @@ class DatasetSchema:
             result["action_dim"] = self.action_dim
         if self.action_layout:
             result["action_layout"] = self.action_layout
+        if self.eef_quaternion_order is not None:
+            result["eef_quaternion_order"] = self.eef_quaternion_order
+        if self.eef_quaternion_starts is not None:
+            result["eef_quaternion_starts"] = self.eef_quaternion_starts
         for name in ("unified_action_reorder", "unified_state_reorder", "unified_feature_mapping",
                      "unified_action_mask_spec", "unified_action_mode", "embodiment_name"):
             if getattr(self, name):

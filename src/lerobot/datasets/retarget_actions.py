@@ -9,6 +9,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from lerobot.dataset_schemas.schema import DatasetSchema
 from lerobot.datasets.synthetic_embodiment import (
     HEAD_EEF_KEY, HUMAN_EEF_EMBODIMENT, EmbodimentSpec, SyntheticActionTable,
     HUMAN_EEF_VALID_KEYS, _scalar_column_to_numpy, _validate_annotation_rows, _vector_column_to_numpy,
@@ -17,6 +18,8 @@ from lerobot.datasets.synthetic_embodiment import (
 
 HEAD_EEF_DIM = 7
 HEAD_EEF_MASK = (3, -4)  # Delta translation, absolute quaternion, like the arm EEF.
+WSA_HEAD_SCHEMA = DatasetSchema(robot_type="head_eef", action_mode="end_effector",
+                                action_mask_spec=[3, -4], eef_quaternion_order="xyzw")
 IDLE_WINDOW = 32
 MIN_ACTIVE_WINDOW_RATIO = 0.7
 DEFAULT_IDLE_ROTATION_THRESHOLD = 0.1  # rad/s
@@ -316,3 +319,131 @@ class RetargetActionSource:
         if self.head_valid is not None:
             valid &= self.head_valid[row + self.offsets]
         return np.where(valid[:, None], poses, 0), valid
+
+
+class HumanEEFActionSource:
+    """Read human EEF windows with both arms valid at the anchor and every target."""
+
+    def __init__(self, root, chunk_size, *, stride=1, action_mode="delta", stats_dir=None,
+                 row_group_cache_size=2, idle_motion_threshold=None,
+                 idle_rotation_threshold=DEFAULT_IDLE_ROTATION_THRESHOLD,
+                 annotation_file="meta/annotations/action.parquet"):
+        if action_mode not in {"abs", "delta"}:
+            raise ValueError("Invalid abs/delta mode")
+        self.root = Path(root)
+        self.chunk_size, self.stride, self.action_mode = chunk_size, stride, action_mode
+        self.idle_motion_threshold = idle_motion_threshold
+        self.idle_rotation_threshold = idle_rotation_threshold
+        self.offsets = np.concatenate(([0], action_offsets(chunk_size, stride, retarget=True)))
+        self.table = SyntheticActionTable.from_parquet(
+            self.root / annotation_file, (HUMAN_EEF_EMBODIMENT,), row_group_cache_size=row_group_cache_size)
+        prefix = embodiment_schema_prefix(
+            json.loads((self.root / "meta/info.json").read_text(encoding="utf-8"))["robot_type"])
+        self.spec = replace(self.table.specs[0], name=f"{prefix}{HUMAN_EEF_EMBODIMENT}")
+        raw_schema = load_embodiment_schemas(self.table.specs, prefix)[0]
+        reorder = [[8, 15, 0, 7], [0, 7, 7, 14], [15, 16, 14, 15], [7, 8, 16, 17]]
+        self.schema = replace(raw_schema, eef_quaternion_order="xyzw", action_mask_spec=[3, -5, 3, -5],
+                              state_reorder=reorder, action_reorder=reorder)
+
+        keys = ("index", "episode_index", "frame_index")
+        fields = pq.ParquetFile(self.table.path).schema_arrow
+        head_keys = [key for key in (HEAD_EEF_KEY, "head.eef") if key in fields.names]
+        if len(head_keys) > 1:
+            raise ValueError(f"{self.table.path}: ambiguous head EEF columns {head_keys}")
+        self.head_spec, self.head_reader, self.head_valid, self.head_stats = None, None, None, None
+        columns = [*keys, *self.spec.valid_keys]
+        if head_keys:
+            key = head_keys[0]
+            dtype = fields.field(key).type
+            if (not (pa.types.is_list(dtype) or pa.types.is_large_list(dtype) or pa.types.is_fixed_size_list(dtype))
+                    or pa.types.is_fixed_size_list(dtype) and dtype.list_size != HEAD_EEF_DIM):
+                raise ValueError(f"{key} must contain seven EEF coordinates")
+            valid_key = f"{key}_valid"
+            self.head_spec = EmbodimentSpec(f"{prefix}head_eef", key, valid_key, HEAD_EEF_DIM, allow_missing=True)
+            self.head_reader = SyntheticActionTable(self.table.path, [self.head_spec], self.table.row_group_offsets,
+                                                    row_group_cache_size=row_group_cache_size)
+            if valid_key in fields.names:
+                if not pa.types.is_boolean(fields.field(valid_key).type):
+                    raise TypeError(f"{valid_key} must be boolean")
+                columns.append(valid_key)
+        metadata = pq.read_table(self.table.path, columns=columns)
+        if self.head_spec is not None and self.head_spec.valid_key in columns:
+            self.head_valid = _scalar_column_to_numpy(metadata[self.head_spec.valid_key].fill_null(False), np.bool_)
+        self.indices, self.episodes, self.frames = [
+            _scalar_column_to_numpy(metadata[key], np.int64) for key in keys]
+        _validate_annotation_rows(self.indices, self.episodes, self.frames, self.table.path, allow_sparse=True)
+        self.idle_bounds = retarget_idle_bounds(
+            self.root, self.table.path, idle_motion_threshold, rotation_threshold=idle_rotation_threshold)
+        continuous = (np.diff(self.episodes) == 0) & (np.diff(self.frames) == 1)
+        bounds = np.r_[0, np.flatnonzero(~continuous) + 1, len(self.episodes)]
+        eligible = np.zeros(len(self.episodes), dtype=bool)
+        for start, stop in zip(bounds[:-1], bounds[1:], strict=True):
+            if start == stop:
+                continue
+            episode = int(self.episodes[start])
+            if self.idle_bounds is not None and episode in self.idle_bounds:
+                crop = self.idle_bounds[episode]
+                if crop is None:
+                    continue
+                origin = start - self.frames[start]
+                start, stop = max(start, origin + crop[0]), min(stop, origin + crop[1])
+            eligible[start:max(start, stop - self.offsets[-1])] = True
+        valid = np.logical_and.reduce([
+            _scalar_column_to_numpy(metadata[key].fill_null(False), np.bool_) for key in self.spec.valid_keys])
+        eligible &= valid
+        for offset in self.offsets[1:]:
+            if offset >= len(eligible):
+                eligible[:] = False
+                break
+            eligible[:-offset] &= valid[offset:]
+        self.valid_anchors = eligible
+
+        self.stats = {}
+        if stats_dir is not None and eligible.any():
+            path = Path(stats_dir) / self.spec.name / "stats.json"
+            self.stats = json.loads(path.read_text(encoding="utf-8"))
+            if self.stats.get("training") != self.training_spec:
+                raise ValueError(f"Statistics window/representation differs from training: {path}")
+            if self.head_spec is not None:
+                head_path = Path(stats_dir) / self.head_spec.name / "stats.json"
+                if head_path.is_file():
+                    self.head_stats = json.loads(head_path.read_text(encoding="utf-8"))
+                    if self.head_stats.get("training") != self.head_training_spec:
+                        raise ValueError(f"Head statistics window/representation differs from training: {head_path}")
+
+    @property
+    def head_training_spec(self):
+        return {**self.training_spec, "action_mask_spec": WSA_HEAD_SCHEMA.action_mask_spec}
+
+    @property
+    def training_spec(self):
+        spec = {"action_mode": self.action_mode, "chunk_size": self.chunk_size, "stride": self.stride,
+                "action_mask_spec": self.schema.action_mask_spec}
+        if self.idle_motion_threshold is not None:
+            spec["idle_filter"] = {"window": IDLE_WINDOW, "min_active_ratio": MIN_ACTIVE_WINDOW_RATIO,
+                                   "motion_threshold": self.idle_motion_threshold,
+                                   "rotation_threshold_rad_s": self.idle_rotation_threshold}
+        return spec
+
+    def rows_for_base(self, base):
+        metadata = base.hf_dataset.select_columns(["index", "episode_index", "frame_index"]).with_format("arrow")[:]
+        indices, episodes, frames = (
+            _scalar_column_to_numpy(metadata[key], np.int64) for key in ("index", "episode_index", "frame_index"))
+        if not len(self.indices):
+            return np.full_like(indices, -1)
+        rows = np.minimum(np.searchsorted(self.indices, indices), len(self.indices) - 1)
+        matched = self.indices[rows] == indices
+        if (not np.array_equal(self.episodes[rows[matched]], episodes[matched])
+                or not np.array_equal(self.frames[rows[matched]], frames[matched])):
+            raise ValueError(f"Retarget annotations do not align with the loaded dataset: {self.root}")
+        return np.where(matched, rows, -1)
+
+    def read_window(self, row):
+        if not 0 <= row < len(self.valid_anchors) or not self.valid_anchors[row]:
+            raise ValueError(f"Invalid human EEF action window at annotation row {row}")
+        stop = row + int(self.offsets[-1]) + 1
+        values = self.table.read_values(0, row, stop, offsets=self.offsets)
+        return values[0].copy(), values[1:].copy()
+
+    def read_head_window(self, row):
+        return RetargetActionSource.read_head_window(self, row)

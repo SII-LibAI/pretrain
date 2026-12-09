@@ -11,7 +11,7 @@ from test_wsa1_5_action import make_action_data
 
 from lerobot.configs.default import DatasetConfig
 from lerobot.policies.wsa1_5.configuration_wsa1_5 import WSA1_5DatasetConfig
-from lerobot.policies.wsa1_5.dataset_wsa1_5 import WSA1_5Dataset, compose_rgb_views, wsa1_5_collate
+from lerobot.policies.wsa1_5.dataset_wsa1_5 import WSA1_5Dataset, wsa1_5_collate
 from lerobot.policies.wsa1_5.utils import visual_augmentation as aug
 
 
@@ -136,7 +136,7 @@ def test_original_branch_and_camera_probabilities():
     assert aug.apply_pixel_augmentation(image, kept[0]) is image
 
 
-@pytest.mark.parametrize("index", [3, 8])  # Goal decoded separately / included in the future window.
+@pytest.mark.parametrize("index", [3, 8])
 @pytest.mark.parametrize("missing_wrist", [False, True])
 @pytest.mark.parametrize("enable_action", [False, True])
 def test_dataset_replays_one_draw_for_history_future_and_teacher(
@@ -179,9 +179,9 @@ def test_dataset_replays_one_draw_for_history_future_and_teacher(
     for frame in [*result.get("history_rgb", []), *result["targets"]["future_rgb"]]:
         torch.testing.assert_close(frame, result["observed_rgb"])
     targets = result["targets"]
-    teacher_canvas, _ = compose_rgb_views([frame[None] for frame in targets["goal_rgb_views"]],
-                                         targets["goal_view_valid"], cfg.rgb_height, cfg.rgb_width)
-    torch.testing.assert_close(teacher_canvas[0] * 2 - 1, result["observed_rgb"])
+    goal = targets["goal_rgb_views"][0][None]
+    main_view = torch.nn.functional.interpolate(goal, (32, 32), mode="bilinear", align_corners=False)[0]
+    torch.testing.assert_close(main_view * 2 - 1, targets["future_rgb"][-1, :, :32])
     condition_keys = ["observed_valid", "future_frame_valid", "frame_timestamps"]
     if enable_action:
         condition_keys += ["state", "state_valid", "history_valid"]

@@ -38,14 +38,10 @@ def test_config_controls_actual_decoded_frames_and_episode_padding(tmp_path, mon
         np.testing.assert_allclose(sample["frame_timestamps"], np.minimum(requested, 39) / 30)
         torch.testing.assert_close(sample["future_frame_valid"], torch.from_numpy(requested < 40))
         torch.testing.assert_close(target["motion_valid"], sample["future_frame_valid"])
-        # Endpoint stays tied to the current subtask, independently of the horizon.
-        assert sample["goal_timestamp"] == pytest.approx((9 if current <= 9 else 39) / 30)
-        goal_frame = 9 if current <= 9 else 39
-        goal_in_window = goal_frame <= min(current + frames * stride, 39)
-        assert len(decoded[0][1]) == frames + 1 + int(goal_in_window)
+        assert sample["goal_timestamp"] == pytest.approx(min(requested[-1], 39) / 30)
+        assert target["goal_view_valid"].item() == (requested[-1] < 40)
+        assert len(decoded) == 2 and len(decoded[0][1]) == frames + 1
         assert len(decoded[1][1]) == frames
-        if not goal_in_window:
-            assert decoded[2][1] == pytest.approx([2 + goal_frame / 30])
 
 
 @pytest.mark.parametrize("frames", [4, 12, 16, 32, 48])
@@ -73,10 +69,10 @@ def test_horizon_reaches_vae_joint_forward_backward_and_prediction(monkeypatch, 
                     "motion_valid": torch.ones(1, frames, dtype=torch.bool)},
     }
     if queries:
-        batch["targets"].update(goal_rgb_views=[[torch.ones(3, 16, 16)] * 3],
-                                 goal_view_valid=torch.ones(1, 3, dtype=torch.bool))
+        batch["targets"].update(goal_rgb_views=[[torch.ones(3, 16, 16)]],
+                                 goal_view_valid=torch.ones(1, 1, dtype=torch.bool))
         def teacher_features(views, valid, device):
-            feature = torch.arange(1, 2049, dtype=torch.float32, device=device).expand(1, 3, 273, -1)
+            feature = torch.arange(1, 2049, dtype=torch.float32, device=device).expand(1, 1, 273, -1)
             return ({layer: feature for layer in policy.config.teacher_layers},
                     valid[:, :, None].expand(-1, -1, 273))
         monkeypatch.setattr(policy.teacher, "features", teacher_features)
@@ -94,7 +90,7 @@ def test_horizon_reaches_vae_joint_forward_backward_and_prediction(monkeypatch, 
     assert policy.flow.rgb.patch_embedding.weight.grad.abs().sum() > 0
     assert policy.flow.motion.patch_embedding.weight.grad.abs().sum() > 0
     if queries:
-        assert seen[0]["G"] == 819
+        assert seen[0]["G"] == 273
         assert policy.future_3d.blocks[0].self_attn.q.weight.grad.abs().sum() > 0
     result = policy.predict_future(batch["observed_rgb"], batch["condition_text"],
                                    observed_valid=batch["observed_valid"])

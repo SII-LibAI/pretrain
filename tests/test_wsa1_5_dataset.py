@@ -24,6 +24,14 @@ class FrameTable(dict):
 
 def make_data(tmp_path, monkeypatch, annotations=True, *, frame_stride=1, include_3d_targets=True,
               future_frames=32):
+    from dataclasses import replace
+    from lerobot.dataset_schemas import get_schema
+
+    def fixture_schema(robot_type):
+        schema = get_schema(robot_type)
+        return replace(schema, image_mapping={**schema.image_mapping, "rgb": "observation.images.image0"})
+
+    monkeypatch.setattr("lerobot.policies.wsa1_5.dataset_wsa1_5.get_schema", fixture_schema)
     tmp_path.mkdir(exist_ok=True)
     (tmp_path / "meta").mkdir(exist_ok=True)
     episode_dir = tmp_path / "meta/episodes/chunk-000"
@@ -62,7 +70,7 @@ def test_boundaries_targets_and_timestamps(tmp_path, monkeypatch):
     ds, seen = make_data(tmp_path, monkeypatch)
     sample = ds[8]
     assert sample["subtask_id"] == 0
-    assert sample["goal_timestamp"] == pytest.approx(9 / 30)
+    assert sample["goal_timestamp"] == pytest.approx(39 / 30)
     assert sample["targets"]["future_rgb"].shape == (32, 3, 384, 320)
     assert sample["targets"]["future_motion"].shape == (32, 3, 192, 160)
     assert sample["future_frame_valid"].sum() == 31
@@ -73,7 +81,7 @@ def test_boundaries_targets_and_timestamps(tmp_path, monkeypatch):
     assert not sample["targets"]["rgb_valid"][31].any()
     assert (sample["targets"]["future_motion"][31] == -1).all()
     np.testing.assert_allclose(seen[0][1][1:33], seen[1][1])
-    assert sample["targets"]["goal_view_valid"].tolist() == [True, False, False]
+    assert sample["targets"]["goal_view_valid"].tolist() == [False]
     assert "both hands" in sample["condition_text"]
     assert "future_motion" not in sample
     assert "goal_rgb_views" not in sample
@@ -112,6 +120,26 @@ def test_missing_video_returns_explicit_invalid_placeholder(tmp_path, monkeypatc
     assert valid.dtype == torch.bool and not valid.any()
 
 
+@pytest.mark.parametrize("shape,names", [
+    ([3, 240, 320], ["channels", "height", "width"]),
+    ([240, 320, 3], ["height", "width", "rgb"]),
+    ([240, 320, 3], None),
+])
+def test_video_metadata_accepts_robotwin_chw_and_lerobot_hwc(tmp_path, monkeypatch, shape, names):
+    ds, _ = make_data(tmp_path, monkeypatch, future_frames=4)
+    ds.meta.features["rgb"].update(shape=shape, names=names)
+    frames = torch.full((2, 3, 240, 320), 0.5)
+    monkeypatch.setattr("lerobot.policies.wsa1_5.dataset_wsa1_5.decode_video_frames", lambda *args: frames)
+    decoded, valid = ds._decode("rgb", [0.0, 0.1], 0)
+    torch.testing.assert_close(decoded, frames)
+    assert valid.all()
+    ds.meta.features["rgb"]["shape"] = [3, 320, 240]
+    ds.meta.features["rgb"]["names"] = ["channels", "height", "width"]
+    with pytest.raises(RuntimeError, match="WSA video decode failed") as failure:
+        ds._decode("rgb", [0.0, 0.1], 0)
+    assert "expected (2, 3, 320, 240)" in str(failure.value.__cause__)
+
+
 def test_missing_motion_is_zero_before_normalization_and_minus_one_after(tmp_path, monkeypatch):
     ds, _ = make_data(tmp_path, monkeypatch)
     del ds.meta.features[ds.config.motion_key]
@@ -134,10 +162,10 @@ def test_future_window_uses_episode_bounds(tmp_path, monkeypatch, frame_stride, 
     torch.testing.assert_close(sample["targets"]["motion_valid"], expected_valid)
     np.testing.assert_allclose(sample["frame_timestamps"], np.minimum(requested, 39) / 30)
     assert ("goal_rgb_views" in sample["targets"]) == include_3d_targets
-    assert len(seen[0][1]) == (34 if include_3d_targets else 33)
+    assert len(seen[0][1]) == 33
+    assert seen[0][1][-1] == pytest.approx(2 + min(requested[-1], 39) / 30)
     if include_3d_targets:
-        assert seen[0][1][-1] == pytest.approx(2 + 9 / 30)
-    assert sample["goal_timestamp"] == pytest.approx(9 / 30)
+        assert sample["targets"]["goal_view_valid"].tolist() == [bool(expected_valid[-1])]
     assert "Subtask: loop" in sample["condition_text"]
 
 
@@ -211,7 +239,7 @@ def test_missing_annotations_and_collate(tmp_path, monkeypatch):
     sample = ds[0]
     assert sample["condition_text"] == condition_text({"task_instruction": "knit"})
     assert not sample["metadata_valid"]
-    assert not sample["targets"]["goal_view_valid"].any()
+    assert sample["targets"]["goal_view_valid"].all()
     batch = wsa1_5_collate([sample, ds[39]])
     assert batch["observed_rgb"].shape == (2, 3, 384, 320)
     assert len(batch["targets"]["goal_rgb_views"]) == 2
@@ -220,29 +248,20 @@ def test_missing_annotations_and_collate(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("annotations", [False, True])
 @pytest.mark.parametrize("use_subtask", [False, True])
-@pytest.mark.parametrize("allow_endframe", [False, True])
-def test_stage1_subtask_and_episode_endpoints(tmp_path, monkeypatch, annotations, use_subtask, allow_endframe):
+def test_stage1_3d_uses_last_video_frame_or_masks_padding(tmp_path, monkeypatch, annotations, use_subtask):
     fixture, _ = make_data(tmp_path, monkeypatch, annotations=annotations, future_frames=4)
-    config = replace(fixture.config, use_subtask=use_subtask, allow_endframe_3d=allow_endframe)
-    dataset = WSA1_5Dataset(fixture.base, config)
-    assert dataset.action_config is None
-    if not use_subtask:
-        assert all(segment.subtask == -1 and not segment.metadata_valid for segment in dataset.segments)
-    for index in (3, 8, 38):  # Separate endpoint decode, endpoint in window, and episode padding.
+    dataset = WSA1_5Dataset(fixture.base, replace(fixture.config, use_subtask=use_subtask))
+    for index in (3, 8, 38):
         sample = dataset[index]
-        has_subtask = annotations and use_subtask
-        endpoint = (9 if index < 10 else 39) if has_subtask else (39 if allow_endframe else None)
-        assert sample["targets"]["goal_view_valid"].tolist() == [endpoint is not None, False, False]
-        assert sample["metadata_valid"] == has_subtask
-        assert ("Subtask:" in sample["condition_text"]) == has_subtask
+        goal_is_valid = index + 4 < 40
+        assert sample["targets"]["goal_view_valid"].tolist() == [goal_is_valid]
+        assert ("Subtask:" in sample["condition_text"]) == (annotations and use_subtask)
         assert "Task: knit" in sample["condition_text"]
         assert "state" not in sample and "action" not in sample["targets"]
-        if endpoint is not None:
-            assert sample["goal_timestamp"] == pytest.approx(endpoint / 30)
-            goal = sample["targets"]["goal_rgb_views"][0]
-            torch.testing.assert_close(goal, torch.full_like(goal, (2 + endpoint / 30) / 4))
-        else:
-            assert not any(view.any() for view in sample["targets"]["goal_rgb_views"])
+        goal, = sample["targets"]["goal_rgb_views"]
+        expected = min(index + 4, 39)
+        assert sample["goal_timestamp"] == pytest.approx(expected / 30)
+        torch.testing.assert_close(goal, torch.full_like(goal, (2 + expected / 30) / 4))
     dataset.include_3d_targets = False
     assert "goal_rgb_views" not in dataset[3]["targets"]
 
@@ -252,18 +271,18 @@ def test_stage1_task_only_ignores_subtask_bounds_but_keeps_original_task(tmp_pat
     sidecar = [{"episode_index": 0, "task_instruction": "original task",
                 "subtasks": [{"start_frame": 99, "end_frame": 1, "subtask_id": 0}]}]
     (tmp_path / "meta/sidecar.json").write_text(json.dumps(sidecar), encoding="utf-8")
-    dataset = WSA1_5Dataset(fixture.base, replace(fixture.config, use_subtask=False, allow_endframe_3d=True))
+    dataset = WSA1_5Dataset(fixture.base, replace(fixture.config, use_subtask=False))
     assert dataset[3]["condition_text"] == condition_text({"task_instruction": "original task"})
-    assert dataset[3]["goal_timestamp"] == pytest.approx(39 / 30)
+    assert dataset[3]["goal_timestamp"] == pytest.approx(7 / 30)
     with pytest.raises(ValueError, match="bounds"):
         WSA1_5Dataset(fixture.base, fixture.config)
 
 
-def test_video_adaptation_trains_rgb_and_endframe_3d_without_actions(tmp_path, monkeypatch):
+def test_video_adaptation_trains_rgb_and_tail_3d_without_actions(tmp_path, monkeypatch):
     from test_wsa1_5_action import action_policy
 
     fixture, _ = make_data(tmp_path, monkeypatch, future_frames=4)
-    config = replace(fixture.config, use_subtask=False, allow_endframe_3d=True,
+    config = replace(fixture.config, use_subtask=False,
                      rgb_height=96, rgb_width=64, motion_height=32, motion_width=32)
     dataset = WSA1_5Dataset(fixture.base, config)
     batch = wsa1_5_collate([dataset[3]])
@@ -273,8 +292,8 @@ def test_video_adaptation_trains_rgb_and_endframe_3d_without_actions(tmp_path, m
 
     class Teacher:
         def features(self, views, valid, device):
-            torch.testing.assert_close(views[0][0], torch.full_like(views[0][0], (2 + 39 / 30) / 4))
-            return ({layer: torch.ones(1, 3, 273, 8, device=device) for layer in policy.config.teacher_layers},
+            torch.testing.assert_close(views[0][0], torch.full_like(views[0][0], (2 + 7 / 30) / 4))
+            return ({layer: torch.ones(1, 1, 273, 8, device=device) for layer in policy.config.teacher_layers},
                     valid[..., None].expand(-1, -1, 273))
 
     policy.teacher = Teacher()
@@ -331,22 +350,22 @@ def test_null_annotation_fields_retain_original_task(tmp_path, monkeypatch, fiel
     sample = rebuilt[np.flatnonzero(rebuilt.sample_indices == 0)[0]]
     assert sample["condition_text"] == condition_text({"task_instruction": "knit"})
     assert not sample["metadata_valid"]
-    assert not sample["targets"]["goal_view_valid"].any()
+    assert sample["targets"]["goal_view_valid"].all()
 
 
-def test_subtask_gaps_keep_task_only_text_and_mask_3d(tmp_path, monkeypatch):
+def test_subtask_gaps_keep_task_only_text(tmp_path, monkeypatch):
     ds, _ = make_data(tmp_path, monkeypatch)
     path = tmp_path / "meta/sidecar.json"
     sidecar = json.loads(path.read_text())
     sidecar[0]["subtasks"] = sidecar[0]["subtasks"][:1]
     path.write_text(json.dumps(sidecar))
     rebuilt = WSA1_5Dataset(ds.base, ds.config)
-    prompt = "You are a robot control agent,follow the instruction.\nTask: knit"
+    prompt = condition_text({"task_instruction": "knit"})
     for index in (10, 20, 39):
         sample = rebuilt[index]
         assert sample["condition_text"] == prompt
         assert sample["subtask_id"] == -1 and not sample["metadata_valid"]
-        assert not sample["targets"]["goal_view_valid"].any()
+        assert sample["targets"]["goal_view_valid"].item() == (index + rebuilt.config.future_frames < 40)
     assert "Subtask: loop" in rebuilt[0]["condition_text"]
 
 

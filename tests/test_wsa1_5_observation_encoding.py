@@ -155,15 +155,15 @@ def test_joint_training_has_one_mixed_forward_and_3d_gradients(monkeypatch, moda
                     "rgb_valid": torch.ones(1, 32, dtype=torch.bool),
                     "future_motion": torch.randn(1, 32, 3, 32, 32),
                     "motion_valid": torch.ones(1, 32, dtype=torch.bool),
-                    "goal_rgb_views": [[torch.ones(3, 16, 16)] * 3],
-                    "goal_view_valid": torch.ones(1, 3, dtype=torch.bool)},
+                    "goal_rgb_views": [[torch.ones(3, 16, 16)]],
+                    "goal_view_valid": torch.ones(1, 1, dtype=torch.bool)},
     }
 
     def teacher_features(views, valid, device):
         # Deterministic endpoint labels; never construct or load Omega.
         feature = torch.arange(2048, device=device).float().add(1)
         feature = feature + views[0][0].mean().to(device)
-        return ({layer: feature.expand(1, 3, 273, -1) for layer in policy.config.teacher_layers},
+        return ({layer: feature.expand(1, 1, 273, -1) for layer in policy.config.teacher_layers},
                 valid[:, :, None].expand(-1, -1, 273))
 
     monkeypatch.setattr(policy.teacher, "features", teacher_features)

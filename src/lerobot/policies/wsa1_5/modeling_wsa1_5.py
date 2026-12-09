@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 from lerobot.policies.pretrained import PreTrainedPolicy
 
+from .attention import VISIBLE
 from .configuration_wsa1_5 import WSA1_5Config
 from .experts import ActionExpert, FrozenWanVAE, RGBVideoExpert, MotionDiTExpert, WorldFlow, wan_config
 from .future_3d import Future3DExpert, geometric_feature_loss
@@ -69,7 +70,7 @@ class WSA1_5_Policy(PreTrainedPolicy):
             weight_dtype = torch.float32 if config.trainable_weights_fp32 else self.model_dtype
             with construction_dtype(weight_dtype):
                 self.action_expert = ActionExpert(config)
-                self.proprio_encoder = nn.Linear(config.state_dim, config.text_dim)
+                self.proprio_encoder = nn.Linear(config.max_state_dim, config.text_dim)
                 matches = configure_rgb(self.flow.rgb, config)
             logging.info("[WSA action] RGB mode=%s LoRA targets=%s", config.rgb_finetune_mode, matches)
         restored_action = False
@@ -191,16 +192,20 @@ class WSA1_5_Policy(PreTrainedPolicy):
         cfg = self.config
         if cfg.freeze_rgb:
             self.flow.rgb.requires_grad_(False)
-        if self.flow.motion is not None and cfg.freeze_motion:
+        action_keys = VISIBLE["A"] if cfg.enable_action and cfg.lambda_action > 0 else ()
+        action_reads_goal = "G" in action_keys
+        goal_used = self.future_3d is not None and (cfg.use_3d_supervision or action_reads_goal)
+        motion_used = cfg.lambda_motion > 0 or "M" in action_keys or (goal_used and "M" in VISIBLE["G"])
+        if self.flow.motion is not None and (cfg.freeze_motion or not motion_used):
             self.flow.motion.requires_grad_(False)
         if self.future_3d is not None:
-            action_supervision = cfg.enable_action and cfg.lambda_action > 0
-            if cfg.freeze_3d or not (cfg.use_3d_supervision or action_supervision):
+            if cfg.freeze_3d or not goal_used:
                 self.future_3d.requires_grad_(False)
             if cfg.freeze_heads or not cfg.use_3d_supervision:
                 self.future_3d.feature_heads.requires_grad_(False)
-            if action_supervision and not cfg.use_3d_supervision and not cfg.freeze_3d:
-                # At the final layer A reads G's K/V; G's own output is unused without 3D loss.
+            last_supervised = cfg.use_3d_supervision and len(self.future_3d.blocks) - 1 in self.future_3d.student_layers
+            if action_reads_goal and not last_supervised and not cfg.freeze_3d:
+                # A only consumes the final G block's keys and values.
                 last = self.future_3d.blocks[-1]
                 for module in [last.self_attn.q, last.self_attn.norm_q, last.self_attn.o, last.ffn, last.norm2]:
                     module.requires_grad_(False)
@@ -277,7 +282,7 @@ class WSA1_5_Policy(PreTrainedPolicy):
         if not return_normalized and (codec is None or raw_state is None):
             raise ValueError("Physical action output requires the matching ActionCodec and current raw_state")
         if codec is not None and (codec.config.action_mode != self.config.action_mode
-                                  or codec.config.action_dim != self.config.action_dim):
+                                  or codec.config.max_action_dim != self.config.max_action_dim):
             raise ValueError("ActionCodec coordinates disagree with the saved policy")
         was_training = self.training
         self.eval()
@@ -293,17 +298,19 @@ class WSA1_5_Policy(PreTrainedPolicy):
                     observed, context, valid, rgb_shape=rgb_shape, motion_shape=motion_shape,
                     motion_placeholder=self._placeholder(observed.shape[0], observed.device) if motion_shape else None,
                     seed=seed, steps=self.config.action_sampler_steps, observed_valid=spatial,
-                    future_3d=self.future_3d, goal_view_valid=self.observed_view_validity(pixels),
-                    action_expert=self.action_expert, return_features=return_world, **history)
+                    future_3d=self.future_3d, goal_view_valid=self.observed_goal_validity(pixels),
+                    action_expert=self.action_expert, action_dims_valid=codec.action_dims_valid if codec is not None else None,
+                    return_features=return_world, **history)
                 result = generated["action"]
                 result = result if return_normalized else codec.decode(result, raw_state)
                 if not return_world:
                     return result
                 rgb, motion, features = generated["rgb"], generated["motion"], generated["3d"]
-                goal_valid = self.observed_view_validity(pixels).repeat_interleave(273, 1).reshape(-1, 3, 273)
+                goal_valid = self.observed_goal_validity(pixels) & (self.future_3d is not None)
+                goal_valid = goal_valid[..., None].expand(-1, -1, 273)
                 features = {key: value.masked_fill(~goal_valid[..., None], 0) for key, value in features.items()}
                 world = {"actions": result, "goal_3d_layer_features": features,
-                         "goal_3d_features": features[self.config.teacher_layers[-1]], "goal_3d_valid": goal_valid}
+                         "goal_3d_features": features.get(self.config.teacher_layers[-1]), "goal_3d_valid": goal_valid}
                 for name, latent in [("rgb", rgb), ("motion", motion)]:
                     decoded = None if latent is None else self.layout.future_from_decoded(self.vae.decode(latent))
                     if decoded is not None:
@@ -320,8 +327,8 @@ class WSA1_5_Policy(PreTrainedPolicy):
 
     def _append_proprio_to_context(self, context, valid, state, state_valid=None):
         validate_text_embedding(context, valid, self.config.max_text_length, self.config.text_dim)
-        if state.shape != (context.shape[0], self.config.state_dim):
-            raise ValueError("Current state must be [B,state_dim]")
+        if state.shape != (context.shape[0], self.config.max_state_dim):
+            raise ValueError("Current state must be [B,max_state_dim]")
         require_finite(state, "Current state")
         if state_valid is None:
             state_valid = torch.ones(context.shape[0], dtype=torch.bool, device=context.device)
@@ -446,18 +453,16 @@ class WSA1_5_Policy(PreTrainedPolicy):
         future_3d = self.future_3d
         if future_3d is not None and pixel_valid is None:
             raise ValueError("Joint 3D sampling requires observed pixel validity")
-        view_valid = self.observed_view_validity(pixel_valid) if future_3d is not None else None
+        view_valid = self.observed_goal_validity(pixel_valid) if future_3d is not None else None
         return self.flow.sample_latents(observed_latent, context, context_valid, rgb_shape=rgb_shape,
                                        motion_shape=motion_shape, motion_placeholder=placeholder,
                                        seed=seed, steps=steps, observed_valid=observed_valid,
                                        future_3d=future_3d, goal_view_valid=view_valid, return_features=return_features)
 
     @staticmethod
-    def observed_view_validity(pixel_valid):
-        h, w = pixel_valid.shape[-2:]
-        return torch.stack([pixel_valid[:, :, :h * 2 // 3].flatten(1).any(1),
-                            pixel_valid[:, :, h * 2 // 3:, :w // 2].flatten(1).any(1),
-                            pixel_valid[:, :, h * 2 // 3:, w // 2:].flatten(1).any(1)], 1)
+    def observed_goal_validity(pixel_valid):
+        height = pixel_valid.shape[-2]
+        return pixel_valid[:, :, :height * 2 // 3].flatten(1).any(dim=1, keepdim=True)
 
     def prepare_training_targets(self, batch):
         target = batch["targets"]
@@ -517,7 +522,7 @@ class WSA1_5_Policy(PreTrainedPolicy):
         if teacher_valid is not None:
             require_bool(teacher_valid, "Teacher feature validity")
             # An absent observed camera has no corresponding active G queries.
-            teacher_valid = teacher_valid & self.observed_view_validity(pixel_valid).repeat_interleave(273, 1).reshape(-1, 3, 273)
+            teacher_valid = teacher_valid & self.observed_goal_validity(pixel_valid)[..., None]
         weights = {"rgb": self.config.lambda_rgb, "motion": self.config.lambda_motion, "3d": self.config.lambda_3d,
                    "action": self.config.lambda_action}
         states, velocities, timesteps = {}, {}, {}
@@ -534,13 +539,14 @@ class WSA1_5_Policy(PreTrainedPolicy):
             if (mask.flatten(1).any(1) & ~batch["state_valid"]).any():
                 raise ValueError("Valid action supervision requires valid current state")
             noisy, action_velocity, action_t = self.action_expert.training_state(target["action"])
-            action_args = dict(action_expert=self.action_expert, action_latent=noisy, action_t=action_t,
+            action_args = dict(action_expert=self.action_expert, action_latent=noisy.masked_fill(~mask, 0), action_t=action_t,
                                action_valid=mask.any(-1))
         prediction = self.flow.velocity(observed, context, context_valid, states.get("rgb"), states.get("motion"),
                                         timesteps.get("rgb"), timesteps.get("motion"), observed_valid=observed_valid,
                                         rgb_valid=masks.get("rgb"), motion_valid=masks.get("motion"),
                                         future_3d=self.future_3d,
-                                        goal_view_valid=self.observed_view_validity(pixel_valid), timer=timer,
+                                        goal_view_valid=self.observed_goal_validity(pixel_valid), timer=timer,
+                                        project_3d=self.config.use_3d_supervision,
                                         **self.encode_history(batch), **action_args)
         losses, metrics = {}, {}
         for name in clean:
@@ -581,8 +587,8 @@ class WSA1_5_Policy(PreTrainedPolicy):
         generated_rgb, generated_motion, features = self.sample_generated_latents(
             observed, context, context_valid, latent_valid, seed=seed, steps=self.config.sampler_steps,
             pixel_valid=pixel_valid, return_features=True)
-        goal_valid = (self.observed_view_validity(pixel_valid) & (self.future_3d is not None))
-        goal_valid = goal_valid.repeat_interleave(273, dim=1).reshape(-1, 3, 273)
+        goal_valid = self.observed_goal_validity(pixel_valid) & (self.future_3d is not None)
+        goal_valid = goal_valid[..., None].expand(-1, -1, 273)
         features = {key: value.masked_fill(~goal_valid[..., None], 0) for key, value in features.items()}
         result = {"goal_3d_features": features[self.config.teacher_layers[-1]] if features else None,
                   "goal_3d_layer_features": features, "goal_3d_valid": goal_valid,

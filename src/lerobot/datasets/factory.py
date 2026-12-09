@@ -342,17 +342,20 @@ def _apply_dataset_stats_overrides(
     else:
         robot_type = base_ds.meta.robot_type
         action_mode = cfg.dataset.action_mode
-        stat_path = HF_LEROBOT_HOME / f"stats/{robot_type}/{action_mode}/stats.json"
+        stats_root = HF_LEROBOT_HOME / "stats" / robot_type
+        if getattr(cfg.policy, "type", None) == "WSA_1_5":
+            stats_root /= "unified72"
+        stat_path = stats_root / action_mode / "stats.json"
     if not stat_path.exists():
         raise FileNotFoundError(
             f"use_external_stats=True but no file found at {stat_path}."
         )
     ext_stats = cast_stats_to_numpy(load_json(stat_path))
     if getattr(getattr(cfg, "policy", None), "type", None) == "WSA_1_5" and base_ds.meta.robot_type == "robotwin":
-        schema = get_schema("robotwin").for_action_space(cfg.policy.action_space)
+        schema = get_schema("robotwin").for_action_space("unified72")
         missing = set(schema.get_state_keys() + schema.get_action_keys()) - ext_stats.keys()
         if missing:
-            raise ValueError(f"{stat_path}: missing RoboTwin {cfg.policy.action_space} statistics for {sorted(missing)}")
+            raise ValueError(f"{stat_path}: missing RoboTwin statistics for {sorted(missing)}")
     logging.info("Using external stats from %s", stat_path)
     base_ds.meta.stats.update(ext_stats)
 
@@ -587,7 +590,7 @@ def make_dataset(cfg: TrainPipelineConfig):
             if (root / "meta/annotations/action.parquet").is_file():
                 available = True
             else:
-                schema = get_schema(info["robot_type"]).for_action_space(cfg.policy.action_space)
+                schema = get_schema(info["robot_type"])
                 available |= all(key in info["features"] for key in schema.get_action_keys())
         if not available:
             raise ValueError("Action supervision is enabled but none of the selected datasets declare actions")

@@ -63,7 +63,7 @@ def launch(monkeypatch, tmp_path, bash):
                  "LAMBDA_MOTION", "LAMBDA_3D", "FEATURE_MSE_WEIGHT", "FEATURE_COSINE_WEIGHT",
                  "SCHEDULER_WARMUP_STEPS", "SCHEDULER_DECAY_STEPS",
                  "PROC_PER_NODE", "NODE_COUNT", "WEIGHT_RULES_PATH", "ENABLE_3D_QUERIES", "FUTURE_FRAMES",
-                 "USE_SUBTASK"]:
+                 "USE_SUBTASK", "FRAME_STRIDE", "LOAD_TEXT_ENCODER", "INIT_CHECKPOINT_PATH"]:
         monkeypatch.delenv(name, raising=False)
 
     default_root = tmp_path / "parent/fixture"
@@ -76,7 +76,8 @@ def launch(monkeypatch, tmp_path, bash):
                "PET_MASTER_ADDR": "127.0.0.1", "PET_MASTER_PORT": "29500", **overrides}
         result = subprocess.run([bash, "launch/wsa_1_5_pretrain.sh", *extra_args], cwd=PROJECT, env=env,
                                 capture_output=True, text=True, check=True, encoding="utf-8")
-        command = launch_arguments(result.stdout, bash)
+        launcher = shlex.split(result.stdout.splitlines()[-1])
+        command = launcher[2:launcher.index("src/lerobot/scripts/lerobot_train.py")] + launch_arguments(result.stdout, bash)
         return dict(arg[2:].split("=", 1) for arg in command if arg.startswith("--") and "=" in arg)
 
     return run
@@ -97,7 +98,7 @@ def test_robotwin_launcher_selects_action_or_video_adaptation(tmp_path, bash, en
     add_dataset(root / "task/aloha-agilex_randomized_500")
     env = {**os.environ, "WSA_DRY_RUN": "1", "CONDA_PREFIX": "/tmp/wsa15-conda",
            "DATA_ROOT": root.as_posix(), "INIT_CHECKPOINT_PATH": (tmp_path / "stage1").as_posix(),
-           "USE_SUBTASK": "false", "ALLOW_ENDFRAME_3D": "true", "LOAD_TEXT_ENCODER": "false",
+           "USE_SUBTASK": "false", "LOAD_TEXT_ENCODER": "false",
            "OUTPUT_DIR": (tmp_path / "output").as_posix(),
            "PET_NNODES": "1", "PET_NPROC_PER_NODE": "1", "PET_NODE_RANK": "0"}
     for key in ("RESUME_CONFIG", "ENABLE_ACTION"):
@@ -113,7 +114,8 @@ def test_robotwin_launcher_selects_action_or_video_adaptation(tmp_path, bash, en
     expected_action = enable_action != "false"
     assert config.policy.enable_action == expected_action
     assert config.dataset.use_external_stats == expected_action
-    assert not config.dataset.use_subtask and config.dataset.allow_endframe_3d
+    assert not config.dataset.use_subtask
+    assert config.policy.max_action_dim == config.policy.max_state_dim == 79
     assert config.policy.init_checkpoint_path == env["INIT_CHECKPOINT_PATH"]
     assert config.dataset.repo_id == clean.as_posix() and not config.resume
     assert config.policy.future_frames == config.dataset.future_frames
@@ -127,10 +129,10 @@ def test_robotwin_launcher_selects_action_or_video_adaptation(tmp_path, bash, en
     assert "--resume=true" in command and not any(arg.startswith("--policy.") for arg in command)
 
 
-def test_midtrain_launcher_online_unified_settings_and_resume(tmp_path, bash):
+def test_midtrain_launcher_online_human_eef_settings_and_resume(tmp_path, bash):
     env = {**os.environ, "WSA_DRY_RUN": "1", "CONDA_PREFIX": "/tmp/wsa15-conda",
            "INIT_CHECKPOINT_PATH": "/tmp/stage1", "RETARGET_STATS_DIR": "/tmp/stats",
-           "DATASET_REPO_ID": "/tmp/native /tmp/human /tmp/umi", "EMBODIMENTS": '["piper","ur7e_wuji"]',
+           "DATASET_REPO_ID": "/tmp/native /tmp/human /tmp/umi",
            "ACTION_MODE": "abs", "ACTION_CHUNK_SIZE": "16", "ACTION_FRAME_STRIDE": "2",
            "SCHEDULER_WARMUP_STEPS": "2000", "SCHEDULER_DECAY_STEPS": "200000",
            "SCHEDULER_DECAY_LR_RATIO": "0.1", "ACTION_SCHEDULER_WARMUP_STEPS": "0",
@@ -145,10 +147,9 @@ def test_midtrain_launcher_online_unified_settings_and_resume(tmp_path, bash):
         return launch_arguments(result.stdout, bash)
     arguments = run()
     config = draccus.parse(TrainPipelineConfig, args=["--policy.device=cpu", *arguments])
-    assert config.policy.enable_action and config.policy.action_space == "unified72"
-    assert config.policy.action_dim == config.policy.state_dim == 72
+    assert config.policy.enable_action
+    assert config.policy.max_action_dim == config.policy.max_state_dim == 79
     assert config.policy.load_text_encoder and config.dataset.retarget_stats_dir == "/tmp/stats"
-    assert config.dataset.embodiments == ["piper", "ur7e_wuji"]
     assert config.policy.action_mode == config.dataset.action_mode == "abs"
     assert config.policy.action_chunk_size == 16 and config.policy.action_frame_stride == 2
     assert config.policy.future_frames == config.dataset.future_frames
@@ -204,15 +205,16 @@ def test_launcher_stage1_weight_initialization_and_resume_are_separate(launch):
 def test_launcher_preserves_assigned_defaults_and_removes_supervision_switch(launch):
     args = launch()
     config = parse_policy(args)
-    assert args["num_processes"] == "2"
-    assert config.lambda_3d == 1
-    assert [config.rgb_lr, config.motion_lr, config.goal_lr, config.heads_lr] == [5e-5] * 4
-    assert config.lambda_rgb == config.lambda_motion == 1
+    assert args["num_processes"] == "1"
+    assert config.lambda_3d == config.lambda_motion == 0.5
+    assert config.lambda_rgb == 1
+    assert [config.rgb_lr, config.motion_lr, config.goal_lr, config.heads_lr] == [1e-4] * 4
     assert (config.feature_mse_weight, config.feature_cosine_weight) == (1, 1)
-    assert not config.trainable_weights_fp32 and not config.load_text_encoder
+    assert not config.trainable_weights_fp32 and config.load_text_encoder
     assert config.scheduler_warmup_steps == 5000
     assert config.scheduler_decay_steps == 300000
-    assert config.future_frames == int(args["dataset.future_frames"]) == 16
+    assert config.future_frames == int(args["dataset.future_frames"]) == 8
+    assert int(args["dataset.frame_stride"]) == 4
     assert config.scheduler_decay_lr_ratio == 0.1
     assert config.use_3d_supervision
     assert "policy.enable_3d_supervision" not in args
@@ -254,11 +256,15 @@ def test_launcher_discovery_reaches_actual_metadata_paths(launch, tmp_path, monk
     assert Path(cfg.dataset.root) == root
     built = []
 
+    class FixtureDataset(SimpleNamespace):
+        def __len__(self):
+            return 40
+
     def build(config, repo_id, transforms, rank):
         path = Path(config.dataset.root) / repo_id
         assert (path / "meta/info.json").is_file()
         built.append(path.resolve())
-        return SimpleNamespace(repo_id=repo_id), {}, "fixture"
+        return FixtureDataset(repo_id=repo_id), {}, "fixture"
 
     monkeypatch.setattr("lerobot.datasets.factory._build_single_dataset", build)
     monkeypatch.setattr("lerobot.datasets.factory.MultiLeRobotDataset", lambda datasets, **kwargs: datasets)

@@ -15,7 +15,7 @@ from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.policies.wsa1_5.attention import GROUPS, VISIBLE, build_causal_attention_mask
 from lerobot.policies.wsa1_5.configuration_wsa1_5 import WSA1_5Config, WSA1_5DatasetConfig
-from lerobot.policies.wsa1_5.dataset_wsa1_5 import ActionCodec, WSA1_5Dataset, action_prompt, wsa1_5_collate
+from lerobot.policies.wsa1_5.dataset_wsa1_5 import _reorder, ActionCodec, WSA1_5Dataset, action_prompt, wsa1_5_collate
 from lerobot.policies.wsa1_5.experts import MotionDiTExpert, RGBVideoExpert, WorldFlow, wan_config
 from lerobot.policies.wsa1_5.future_3d import Future3DExpert
 from lerobot.policies.wsa1_5.initialization import LoRALinear, load_stage1_policy
@@ -26,7 +26,7 @@ from lerobot.policies.wsa1_5.text_embeddings import text_embedding_path
 
 def action_config(**overrides):
     args = {"device": "cpu", "dtype": "float32", "push_to_hub": False, "enable_action": True,
-                "state_dim": 2, "action_dim": 2, "action_chunk_size": 4, "action_hidden_dim": 12, "action_ffn_dim": 24,
+                "action_chunk_size": 4, "action_hidden_dim": 12, "action_ffn_dim": 24,
                 "rgb_hidden_dim": 16, "rgb_ffn_dim": 32, "motion_hidden_dim": 12, "motion_ffn_dim": 24,
                 "goal_hidden_dim": 10, "goal_ffn_dim": 20, "num_layers": 3, "num_heads": 2, "head_dim": 8,
                 "latent_channels": 4, "text_dim": 8, "freq_dim": 8, "max_text_length": 4,
@@ -66,11 +66,11 @@ def action_policy(**kwargs):
 def action_batch(cfg):
     out = {"observed_rgb": torch.rand(1, 3, cfg.rgb_height, cfg.rgb_width) * 2 - 1,
                "observed_valid": torch.ones(1, 1, cfg.rgb_height, cfg.rgb_width, dtype=torch.bool),
-               "condition_text": ["Task: move"], "state": torch.rand(1, cfg.state_dim), "state_valid": torch.ones(1, dtype=torch.bool),
+               "condition_text": ["Task: move"], "state": torch.rand(1, cfg.max_state_dim), "state_valid": torch.ones(1, dtype=torch.bool),
                "text_embedding": torch.rand(1, cfg.max_text_length, cfg.text_dim),
                "text_valid": torch.ones(1, cfg.max_text_length, dtype=torch.bool),
-               "targets": {"action": torch.rand(1, cfg.action_chunk_size, cfg.action_dim),
-                        "action_valid_mask": torch.ones(1, cfg.action_chunk_size, cfg.action_dim, dtype=torch.bool)}}
+               "targets": {"action": torch.rand(1, cfg.action_chunk_size, cfg.max_action_dim),
+                        "action_valid_mask": torch.ones(1, cfg.action_chunk_size, cfg.max_action_dim, dtype=torch.bool)}}
     if cfg.num_history_frame:
         out.update(history_rgb=torch.rand(1, cfg.num_history_frame, 3, cfg.rgb_height, cfg.rgb_width) * 2 - 1,
                    history_valid=torch.ones(1, cfg.num_history_frame, 1, cfg.rgb_height, cfg.rgb_width, dtype=torch.bool))
@@ -82,14 +82,14 @@ def action_batch(cfg):
 def test_five_group_mask_and_padding():
     actual = build_causal_attention_mask(dict.fromkeys(GROUPS, 1))
     expected = torch.tensor([[1, 0, 0, 0, 0], [1, 1, 0, 0, 0], [1, 0, 1, 0, 0],
-                             [1, 1, 1, 1, 0], [1, 0, 0, 1, 1]], dtype=torch.bool)
+                             [1, 1, 1, 1, 0], [1, 1, 1, 1, 1]], dtype=torch.bool)
     torch.testing.assert_close(actual, expected)
     valid = {g: torch.ones(2, 1, dtype=torch.bool) for g in GROUPS}
     valid["G"][0] = False
     padded = build_causal_attention_mask(dict.fromkeys(GROUPS, 1), valid_tokens=valid)
     assert not padded[0, :, 3].any() and not padded[0, :, :, 3].any()
     torch.testing.assert_close(padded[1, 0], expected)
-    assert VISIBLE["A"] == ("O", "G", "A")
+    assert VISIBLE["A"] == ("O", "R", "M", "G", "A")
 
 
 @pytest.mark.parametrize("frame,count,stride,expected,valid", [
@@ -109,11 +109,12 @@ def test_history_indices_and_online_buffer(frame, count, stride, expected, valid
     assert masks[0, :, 0, 0, 0].tolist() == valid
 
 
-def make_action_data(tmp_path, monkeypatch, *, mode="delta", use_subtask=False, allow_endframe=True, annotations=True):
+def make_action_data(tmp_path, monkeypatch, *, mode="delta", use_subtask=False, annotations=True):
     fixture, seen = make_data(tmp_path, monkeypatch, annotations=annotations, future_frames=4)
     base = fixture.base
     base.meta.robot_type = "aloha_robotwin"
     from lerobot.dataset_schemas import get_schema
+    from lerobot.policies.wsa1_5.action_geometry import action_stats_metadata
     schema = get_schema("aloha_robotwin")
     # Real schema: xyz + quaternion + gripper per arm = 16.
     dimensions = [3, 4, 1, 3, 4, 1]
@@ -121,15 +122,17 @@ def make_action_data(tmp_path, monkeypatch, *, mode="delta", use_subtask=False, 
     for keys, offset in [(schema.get_state_keys(), 10), (schema.get_action_keys(), 20)]:
         for key, dim in zip(keys, dimensions, strict=True):
             base.meta.features[key] = {"dtype": "float32", "shape": [dim]}
-            base.hf_dataset[key] = [[float(i + offset)] * dim for i in range(40)]
+            base.hf_dataset[key] = [[1., 0., 0., 0.] if dim == 4 else [float(i + offset)] * dim for i in range(40)]
             stats[key] = {"mean": [1.] * dim, "std": [2.] * dim}
+            if key in schema.get_action_keys():
+                stats[key].update(action_stats_metadata(schema, mode))
     base.meta.stats = stats
     path = tmp_path / "action_stats.json"
     path.write_text(json.dumps(stats), encoding="utf-8")
     (tmp_path / "meta/info.json").write_text(json.dumps({"robot_type": "aloha_robotwin"}), encoding="utf-8")
-    cfg = action_config(state_dim=16, action_dim=16, action_chunk_size=5, num_history_frame=4, history_frame_stride=2)
+    cfg = action_config(action_chunk_size=5, num_history_frame=4, history_frame_stride=2)
     cfg.action_mode = mode
-    data_cfg = replace(fixture.config, use_subtask=use_subtask, allow_endframe_3d=allow_endframe,
+    data_cfg = replace(fixture.config, use_subtask=use_subtask,
                        action_mode=mode, use_external_stats=True, external_stats_path=str(path))
     ds = WSA1_5Dataset(base, data_cfg, action_config=cfg)
     return ds, seen
@@ -139,16 +142,18 @@ def make_action_data(tmp_path, monkeypatch, *, mode="delta", use_subtask=False, 
 def test_action_dataset_alignment_masks_normalization(tmp_path, monkeypatch, mode):
     ds, seen = make_action_data(tmp_path, monkeypatch, mode=mode)
     sample = ds[38]
-    assert sample["state"].shape == (16,) and sample["state_valid"]
-    assert sample["targets"]["action"].shape == (5, 16)
+    assert sample["state"].shape == (79,) and sample["state_valid"]
+    assert not sample["state"][17:].any()
+    assert sample["targets"]["action"].shape == (5, 79)
+    assert not sample["targets"]["action_valid_mask"][:, 17:].any()
     assert sample["targets"]["action_valid_mask"].any(-1).tolist() == [True, True, False, False, False]
     assert sample["history_rgb"].shape == (4, 3, 384, 320)
     assert sample["history_valid"][:, :, :256].all()
     codec = ds.action_codec
     raw = {key: torch.tensor(ds.base.hf_dataset[key][38]) for key in codec.state_keys}
-    decoded = codec.decode(sample["targets"]["action"], raw)
-    torch.testing.assert_close(decoded[0], torch.full((16,), 58.))
-    torch.testing.assert_close(decoded[1:], torch.full((4, 16), 59.))
+    decoded = codec.decode(sample["targets"]["action"][:2], raw)
+    expected = torch.tensor([[v, v, v, 1., 0., 0., 0., v] * 2 for v in (58., 59.)])
+    torch.testing.assert_close(decoded, expected)
     assert "Subtask" not in sample["condition_text"] and "home" not in sample["condition_text"]
     assert "Control Mode: endpose_effector" in sample["condition_text"]
     early = ds[3]
@@ -157,34 +162,25 @@ def test_action_dataset_alignment_masks_normalization(tmp_path, monkeypatch, mod
     window = next(times for path, times in reversed(seen) if path.endswith("rgb") and len(times) > 5)
     assert max(window[5:9]) <= 2 + 3 / 30
     collated = wsa1_5_collate([early, sample])
-    assert collated["targets"]["action"].shape == (2, 5, 16)
+    assert collated["targets"]["action"].shape == (2, 5, 79)
 
 
-@pytest.mark.parametrize("subtask,endframe,annotation,expected", [
-    (True, True, True, 9), (True, True, False, 39), (False, True, True, 39),
-    (False, False, True, None), (True, False, False, None),
-])
-def test_goal_and_prompt_modes(tmp_path, monkeypatch, subtask, endframe, annotation, expected):
-    ds, seen = make_action_data(tmp_path, monkeypatch, use_subtask=subtask,
-                                allow_endframe=endframe, annotations=annotation)
-    sample = ds[3]
-    flags = sample["targets"]["goal_view_valid"]
-    assert flags.any().item() == (expected is not None)
-    if expected is not None:
-        assert sample["goal_timestamp"] == pytest.approx(expected / 30)
-    else:
-        assert all(2 + 39 / 30 not in times for _, times in seen)
-    if subtask and annotation:
-        assert "Subtask: loop" in sample["condition_text"] and "both hands" in sample["condition_text"]
-    else:
-        assert "Subtask" not in sample["condition_text"] and "home" not in sample["condition_text"]
+@pytest.mark.parametrize("subtask", [True, False])
+@pytest.mark.parametrize("annotation", [True, False])
+def test_future_3d_timestamp_is_independent_of_subtask_text(tmp_path, monkeypatch, subtask, annotation):
+    ds, _ = make_action_data(tmp_path, monkeypatch, use_subtask=subtask, annotations=annotation)
+    sample = ds[8]
+    assert sample["goal_timestamp"] == pytest.approx(12 / 30)
+    assert sample["targets"]["goal_view_valid"].tolist() == [True]
+    assert ("Subtask: loop" in sample["condition_text"]) == (subtask and annotation)
+    assert ds[38]["targets"]["goal_view_valid"].tolist() == [False]
     ds.include_3d_targets = False
-    assert "goal_rgb_views" not in ds[3]["targets"]
+    assert "goal_rgb_views" not in ds[8]["targets"]
 
 
 def test_prompt_hash_and_mode_validation():
     a = action_prompt("move", "joint", "delta")
-    assert a.startswith("You are a robot control agent,follow the instruction.\nTask: move\n")
+    assert a.startswith("An egocentric video of an agent carrying out the following task.\nTask: move\n")
     b = action_prompt("move", "joint", "abs")
     assert text_embedding_path("cache", a) != text_embedding_path("cache", b)
     with pytest.raises(ValueError, match="control/action"):
@@ -206,7 +202,7 @@ def test_required_stats_and_missing_actions(tmp_path, monkeypatch):
 def test_action_stats_fit_existing_checkpoint_serializer(tmp_path, monkeypatch):
     from lerobot.datasets.utils import serialize_dict
     ds, _ = make_action_data(tmp_path, monkeypatch)
-    stats = ds.action_codec.stats
+    stats = ds.checkpoint_stats
     saved = serialize_dict({"aloha_robotwin": stats})
     ds.base.meta.stats = saved["aloha_robotwin"]
     codec = ActionCodec(ds.base.meta, ds.action_config)
@@ -240,7 +236,7 @@ def test_action_flow_gradient_mask_and_seed():
     out = policy.predict_action_chunk(batch, seed=4, return_normalized=True)
     again = policy.predict_action_chunk(batch, seed=4, return_normalized=True)
     torch.testing.assert_close(out, again, rtol=0, atol=0)
-    assert out.shape == (1, 4, 2)
+    assert out.shape == (1, 4, 79)
     batch["targets"]["action_valid_mask"].zero_()
     zero, _ = policy(batch)
     assert zero.item() == 0
@@ -253,7 +249,7 @@ def test_action_tokens_use_rope_without_extra_absolute_positions(hidden_dim):
     cfg = policy.config
     batch = action_batch(cfg)
     context, valid = policy._append_proprio_to_context(batch["text_embedding"], batch["text_valid"], batch["state"])
-    noisy = torch.ones(1, cfg.action_chunk_size, cfg.action_dim)
+    noisy = torch.ones(1, cfg.action_chunk_size, cfg.max_action_dim)
     prepared = policy.action_expert.prepare(noisy, torch.tensor([500.]), context, valid)
     torch.testing.assert_close(prepared.tokens, policy.action_expert.action_encoder(noisy), rtol=0, atol=0)
     torch.testing.assert_close(prepared.tokens[:, 0], prepared.tokens[:, -1], rtol=0, atol=0)
@@ -278,7 +274,7 @@ def test_shared_proprio_context_reaches_world_and_action_in_training_and_inferen
     hook.remove()
     state_hook.remove()
     assert len(captured) == 1 + cfg.action_sampler_steps and len(proprio_calls) == 2
-    assert policy.proprio_encoder.weight.shape == (cfg.text_dim, cfg.state_dim)
+    assert policy.proprio_encoder.weight.shape == (cfg.text_dim, cfg.max_state_dim)
     shared = torch.cat([batch["text_embedding"].masked_fill(~batch["text_valid"][..., None], 0),
                         policy.proprio_encoder(batch["state"])[:, None]], 1)
     valid = torch.cat([batch["text_valid"], torch.ones(1, 1, dtype=torch.bool)], 1)
@@ -318,7 +314,7 @@ def test_missing_state_is_masked_for_shared_world_conditioning():
 def test_legacy_action_state_projection_is_not_silently_loaded():
     policy = action_policy()
     legacy = {key: value for key, value in policy.state_dict().items() if not key.startswith("proprio_encoder.")}
-    legacy["action_expert.state_encoder.weight"] = torch.zeros(policy.config.action_hidden_dim, policy.config.state_dim)
+    legacy["action_expert.state_encoder.weight"] = torch.zeros(policy.config.action_hidden_dim, policy.config.max_state_dim)
     legacy["action_expert.state_encoder.bias"] = torch.zeros(policy.config.action_hidden_dim)
     with pytest.raises(RuntimeError, match="proprio_encoder"):
         policy.load_state_dict(legacy, strict=True)
@@ -453,11 +449,10 @@ def test_offline_stage1_cannot_silently_initialize_an_online_text_encoder(tmp_pa
         load_stage1_policy(stage2, tmp_path)
 
 
-def test_stage2_config_parse_and_old_stage1_defaults(tmp_path):
+def test_stage2_config_parse_and_default_action_dimensions(tmp_path):
     with draccus.config_type("json"):
         parsed = draccus.parse(TrainPipelineConfig, args=[
             "--policy.type=WSA_1_5", "--policy.device=cpu", "--policy.enable_action=true",
-            "--policy.state_dim=16", "--policy.action_dim=16",
             "--dataset.type=wsa1_5", "--dataset.repo_id=fixture",
         ])
     assert parsed.policy.enable_action and parsed.dataset.use_subtask is False
@@ -465,8 +460,8 @@ def test_stage2_config_parse_and_old_stage1_defaults(tmp_path):
     cfg = WSA1_5Config(device="cpu", push_to_hub=False)
     assert not cfg.enable_action and cfg.sparse_frame_encoding == "joint"
     assert "action" not in cfg.get_scheduler_preset().group_schedules
-    with pytest.raises(ValueError, match="state_dim"):
-        WSA1_5Config(device="cpu", push_to_hub=False, enable_action=True)
+    stage2 = WSA1_5Config(device="cpu", push_to_hub=False, enable_action=True)
+    assert stage2.max_state_dim == stage2.max_action_dim == 79
 
 
 def test_action_depth_and_lora_bad_targets():
@@ -488,7 +483,7 @@ def test_joint_world_output_reuses_rollout_and_masks_goal(monkeypatch):
     monkeypatch.setattr(policy.flow, "sample_latents", record)
     result = policy.predict_action_chunk(batch, seed=7, return_normalized=True, return_world=True)
     assert len(calls) == 1 and result["future_rgb"].shape == (1, 4, 3, 96, 64)
-    assert not result["goal_3d_layer_features"][23][:, 1:].any()
+    assert result["goal_3d_layer_features"][23].shape == (1, 1, 273, 8)
     assert not result["future_rgb"][:, :, :, 64:].any()
     torch.testing.assert_close(result["actions"], policy.predict_action_chunk(batch, seed=7, return_normalized=True))
 
@@ -500,12 +495,12 @@ def test_single_joint_training_forward_and_teacher_only_labels(monkeypatch):
     batch["targets"].update(
         future_motion=torch.rand(1, 4, 3, cfg.motion_height, cfg.motion_width),
         motion_valid=torch.ones(1, 4, dtype=torch.bool),
-        goal_rgb_views=[[torch.zeros(3, 8, 8) for _ in range(3)]],
-        goal_view_valid=torch.ones(1, 3, dtype=torch.bool))
+        goal_rgb_views=[[torch.zeros(3, 8, 8)]],
+        goal_view_valid=torch.ones(1, 1, dtype=torch.bool))
     class Teacher:
         def features(self, views, valid, device):
             value = views[0][0].mean() + 1
-            return {layer: torch.full((1, 3, 273, 8), value, device=device) for layer in cfg.teacher_layers}, valid[..., None].expand(-1, -1, 273)
+            return {layer: torch.full((1, 1, 273, 8), value, device=device) for layer in cfg.teacher_layers}, valid[..., None].expand(-1, -1, 273)
     policy.teacher = Teacher()
     captured = []
     def record(module, args, output):
@@ -516,7 +511,7 @@ def test_single_joint_training_forward_and_teacher_only_labels(monkeypatch):
     loss, metrics = policy(batch)
     assert len(captured) == 1
     changed = {**batch, "targets": {**batch["targets"],
-                                    "goal_rgb_views": [[torch.ones(3, 8, 8) for _ in range(3)]]}}
+                                    "goal_rgb_views": [[torch.ones(3, 8, 8)]]}}
     torch.manual_seed(53)
     _, other_metrics = policy(changed)
     torch.testing.assert_close(captured[0], captured[1], rtol=0, atol=0)
@@ -586,7 +581,8 @@ def test_history_and_action_windows_do_not_cross_episode(tmp_path, monkeypatch):
     last, first = rebuilt[39], rebuilt[40]
     assert last["targets"]["action_valid_mask"].any(-1).tolist() == [True, False, False, False, False]
     assert not first["history_valid"].any()
-    assert first["targets"]["action_valid_mask"].all()
+    assert first["targets"]["action_valid_mask"][:, ds.action_codec.action_dims_valid].all()
+    assert not first["targets"]["action_valid_mask"][:, 17:].any()
 
 
 def test_real_stage2_save_and_reload_uses_no_stage1_assets(tmp_path, monkeypatch):
@@ -687,7 +683,7 @@ def test_independent_encoding_uses_shared_training_and_inference_path():
     assert torch.isfinite(loss) and policy.action_expert.head.weight.grad is not None
     first = policy.predict_action_chunk(batch, seed=8, return_normalized=True)
     second = policy.predict_action_chunk(batch, seed=8, return_normalized=True)
-    assert first.shape == (1, policy.config.action_chunk_size, policy.config.action_dim)
+    assert first.shape == (1, policy.config.action_chunk_size, policy.config.max_action_dim)
     torch.testing.assert_close(first, second, rtol=0, atol=0)
 
 
@@ -697,23 +693,44 @@ def test_original_plain_stats_lookup_by_embodiment_or_explicit_path(tmp_path, mo
     ds, _ = make_action_data(tmp_path / "dataset", monkeypatch)
     monkeypatch.setattr("lerobot.datasets.factory.HF_LEROBOT_HOME", tmp_path)
     path = (tmp_path / "single_dataset_stats.json" if explicit_path
-            else tmp_path / "stats/aloha_robotwin/delta/stats.json")
+            else tmp_path / "stats/aloha_robotwin/unified72/delta/stats.json")
     path.parent.mkdir(parents=True, exist_ok=True)
-    stats = {key: {"mean": [3.] * len(entry["mean"]), "std": [4.] * len(entry["std"])}
+    stats = {key: {**entry, "mean": [3.] * len(entry["mean"]), "std": [4.] * len(entry["std"])}
              for key, entry in ds.base.meta.stats.items()}
     path.write_text(json.dumps(stats), encoding="utf-8")
     data_cfg = replace(ds.config, external_stats_path=str(path) if explicit_path else None)
     cfg = TrainPipelineConfig(policy=ds.action_config, dataset=data_cfg)
     _apply_dataset_stats_overrides(cfg, ds.base)
     rebuilt = WSA1_5Dataset(ds.base, data_cfg, action_config=ds.action_config)
-    torch.testing.assert_close(rebuilt[0]["state"], torch.full((16,), 7 / (4 + 1e-6)))
+    expected = torch.tensor([7., 7., 7., -3., -3., -3., -2., 7.] * 2) / (4 + 1e-6)
+    torch.testing.assert_close(rebuilt[0]["state"], _reorder(expected, rebuilt.action_codec.schema.state_reorder, 79))
     assert set(rebuilt.action_codec.stats) == set(stats)
 
 
-def test_action_loss_backpropagates_through_parallel_goal_and_rgb():
-    policy = action_policy(rgb_finetune_mode="full", lambda_rgb=0, lambda_3d=0)
-    loss, _ = policy(action_batch(policy.config))
+def test_action_loss_backpropagates_through_parallel_world_groups():
+    policy = action_policy(rgb_finetune_mode="full", enable_motion=True, lambda_rgb=0, lambda_motion=0, lambda_3d=0)
+    batch = action_batch(policy.config)
+    motion = torch.randn(1, 4, 3, 32, 32)
+    batch["targets"].update(future_motion=motion, motion_valid=torch.ones(1, 4, dtype=torch.bool))
+    loss, _ = policy(batch)
     loss.backward()
     assert policy.flow.rgb.patch_embedding.weight.grad.abs().sum() > 0
+    assert policy.flow.motion.patch_embedding.weight.grad.abs().sum() > 0
     assert policy.future_3d.blocks[0].self_attn.k.weight.grad.abs().sum() > 0
+    assert all(p.grad is not None for p in policy.parameters() if p.requires_grad)
+
+
+def test_action_without_goal_attention_freezes_unsupervised_goal_and_motion(monkeypatch):
+    monkeypatch.setitem(VISIBLE, "A", ("O", "R", "A"))
+    policy = action_policy(rgb_finetune_mode="full", enable_motion=True, lambda_motion=0, lambda_3d=0)
+    batch = action_batch(policy.config)
+    motion = torch.full((1, 4, 3, 32, 32), -1.0)
+    batch["targets"].update(future_motion=motion, motion_valid=torch.zeros_like(motion[:, :, :1], dtype=torch.bool))
+    loss, _ = policy.training_forward(batch)
+    loss.backward()
+
+    assert not any(p.requires_grad for p in policy.future_3d.parameters())
+    assert not any(p.requires_grad for p in policy.flow.motion.parameters())
+    assert {group["name"] for group in policy.get_optim_params()} == {"rgb", "action"}
+    assert policy.action_expert.head.weight.grad.abs().sum() > 0
     assert all(p.grad is not None for p in policy.parameters() if p.requires_grad)

@@ -85,9 +85,8 @@ def parse_args():
     parser.add_argument("--instruction-type", default="unseen")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--action-mode", choices=("auto", "abs", "delta"), default="auto")
-    parser.add_argument("--action-space", choices=("auto", "legacy", "unified72"), default="auto")
     parser.add_argument("--control", choices=("auto", "eef", "joint"), default="auto",
-                        help="RoboTwin execution interface; auto selects EEF for legacy robotwin, joint for unified72.")
+                        help="RoboTwin execution interface; auto uses the native action schema.")
     parser.add_argument("--dtype", choices=("auto", "float32", "bfloat16", "float16"), default="auto")
     parser.add_argument("--num-episodes", type=int, default=100)
     parser.add_argument("--fps", type=int, default=30)

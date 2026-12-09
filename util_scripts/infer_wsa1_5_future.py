@@ -68,7 +68,7 @@ def load_observation(args, config):
         stats = json.loads(stats_path.read_text(encoding="utf-8")) if stats_path.is_file() else {}
         if args.external_stats_path is None:
             stats = stats.get(base.meta.robot_type, {})
-        schema = get_schema(base.meta.robot_type).for_action_space(config.action_space)
+        schema = get_schema(base.meta.robot_type).for_action_space("unified72")
         missing = set(schema.get_state_keys() + schema.get_action_keys()) - stats.keys()
         if missing:
             raise ValueError(f"{stats_path}: missing action statistics for {base.meta.robot_type!r}: {sorted(missing)}; "
@@ -92,15 +92,15 @@ def load_observation(args, config):
     views, flags = zip(*(dataset._decode(key, [dataset.timestamps[index]], episode)
                          for key in dataset.view_keys), strict=True)
     canvas, valid = compose_rgb_views(views, flags, config.rgb_height, config.rgb_width)
+    future_indices, future_valid, _ = dataset._future_window(index, episode)
     source = {"dataset_root": str(root), "episode_index": episode, "frame_index": frame,
               "start_timestamp": float(dataset.timestamps[index]), "frame_stride": data.frame_stride,
               "future_frame_offsets": [i * data.frame_stride for i in range(1, config.future_frames + 1)],
               "view_keys": dataset.view_keys,
-              "goal_reference_frame_index": (int(dataset.frame_indices[segment.last]) if segment.metadata_valid else
-                                               len(dataset.timestamps) - 1 if data.allow_endframe_3d else None)}
+              "goal_reference_frame_index": int(dataset.frame_indices[future_indices[-1]]) if future_valid[-1] else None}
     from lerobot.policies.wsa1_5.teacher import preprocess_omega_views
 
-    reference = (dataset, index, preprocess_omega_views([view[0] for view in views])[None])
+    reference = (dataset, index, preprocess_omega_views([views[0][0]])[None])
     return canvas * 2 - 1, valid, segment.text, source, root / data.text_embedding_dir, reference
 
 
@@ -128,16 +128,14 @@ def load_action_condition(reference, config):
 
 def load_future_gt(reference, episode):
     import torch.nn.functional as F
-    from lerobot.policies.wsa1_5.dataset_wsa1_5 import LeRobotDataset, compose_rgb_views
+    from lerobot.policies.wsa1_5.dataset_wsa1_5 import compose_rgb_views
 
     dataset, index, _ = reference
-    queries, padding = LeRobotDataset._get_query_indices(dataset, index, episode)
     key = dataset.config.motion_key
-    indices = queries[key]
+    indices, time_valid, _ = dataset._future_window(index, episode)
     timestamps = dataset.timestamps[indices]
     views, flags = zip(*(dataset._decode(view, timestamps, episode) for view in dataset.view_keys), strict=True)
     rgb, valid = compose_rgb_views(views, flags, dataset.config.rgb_height, dataset.config.rgb_width)
-    time_valid = ~padding[f"{key}_is_pad"]
     valid &= time_valid[:, None, None, None]
     motion, motion_valid = dataset._decode(key, timestamps, episode)
     motion = F.interpolate(motion, size=(dataset.config.motion_height, dataset.config.motion_width),
@@ -152,16 +150,17 @@ def load_goal_gt(reference, source, omega_path, device, dtype):
 
     frame = source["goal_reference_frame_index"]
     if frame is None:
-        return None  # No target annotation: never substitute an arbitrary future frame.
-    dataset, _, _ = reference
-    views, flags = zip(*(dataset._decode(key, [dataset.timestamps[frame]], source["episode_index"])
-                         for key in dataset.view_keys), strict=True)
-    valid = torch.tensor([[bool(flag[0]) for flag in flags]])
+        return None
+    dataset, index, _ = reference
+    episode = source["episode_index"]
+    future, _, _ = dataset._future_window(index, episode)
+    view, flag = dataset._decode(dataset.view_keys[0], [dataset.timestamps[future[-1]]], episode)
+    valid = flag[None]
     if not valid.any():
         return None
     teacher = OmegaTeacher(str(omega_path), dtype=dtype)
-    features, mask = teacher.features([[view[0] for view in views]], valid, torch.device(device))
-    images = preprocess_omega_views([view[0] for view in views])[None]
+    features, mask = teacher.features([[view[0]]], valid, torch.device(device))
+    images = preprocess_omega_views([view[0]])[None]
     # Reuse the exact same decoder for target and predicted G features.
     decoder = teacher.model.dense_head.float().eval().requires_grad_(False)
     return decoder, {"goal_3d_layer_features": features, "goal_3d_valid": mask}, images
@@ -195,17 +194,17 @@ def decode_goal_depth(decoder, prediction, images, device):
     tokens = [None] * (max(layers) + 1)  # DenseHead only consumes its four cached layers.
     for layer in layers:
         value = features[layer]
-        if value.shape != (1, 3, 273, 2048) or not torch.isfinite(value).all():
+        if value.shape != (1, 1, 273, 2048) or not torch.isfinite(value).all():
             raise ValueError(f"非法预测 G 特征：layer={layer}")
         tokens[layer] = value.to(device=device, dtype=torch.float32)
     valid = prediction["goal_3d_valid"]
-    if valid.dtype != torch.bool or valid.shape != (1, 3, 273):
-        raise ValueError("3D token validity 必须是 bool [1,3,273]")
+    if valid.dtype != torch.bool or valid.shape != (1, 1, 273):
+        raise ValueError("3D token validity 必须是 bool [1,1,273]")
     if not torch.equal(valid, valid[..., :1].expand_as(valid)) or not valid.any():
         raise ValueError("3D token validity 必须按完整视角标记，且至少一个视角有效")
     with torch.inference_mode(), torch.autocast(device_type=torch.device(device).type, enabled=False):
         depth, confidence = decoder(tokens, images=images.to(device=device, dtype=torch.float32), patch_token_start=17)
-    if depth.shape != (1, 3, 256, 256, 1) or confidence.shape != (1, 3, 256, 256):
+    if depth.shape != (1, 1, 256, 256, 1) or confidence.shape != (1, 1, 256, 256):
         raise ValueError("Omega decoder 输出尺寸错误")
     if not torch.isfinite(depth).all() or not torch.isfinite(confidence).all() or (depth <= 0).any():
         raise FloatingPointError("Omega decoder 输出非有限或非正深度")
@@ -237,22 +236,19 @@ def save_depth(output, predicted, target, goal_frame):
     datasets = [predicted] + ([target] if target is not None else [])
     values = np.concatenate([depth[valid].numpy().reshape(-1) for depth, _, valid in datasets])
     low, high = map(float, np.percentile(values, [2, 98]))
-    overview = Image.new("RGB", (512, 3 * 280))
-    for view in range(3):
-        images = []
-        for result in (target, predicted):
-            if result is None or not result[2][view]:
-                images.append(None)
-                continue
-            depth = result[0][view].numpy()
-            scaled = np.clip((depth - low) / (high - low), 0, 1) if high > low else np.zeros_like(depth)
-            images.append(Image.fromarray((colormaps["turbo"](scaled)[..., :3] * 255).round().astype(np.uint8)))
-        left = f"GT (Omega) view {view}, frame {goal_frame}" if images[0] is not None else f"GT view {view}: unavailable"
-        right = f"Predicted G view {view}" if images[1] is not None else f"Predicted view {view}: invalid"
-        overview.paste(image_pair(*images, left, right, (256, 256)), (0, view * 280))
+    images = []
+    for result in (target, predicted):
+        if result is None or not result[2][0]:
+            images.append(None)
+            continue
+        depth = result[0][0].numpy()
+        scaled = np.clip((depth - low) / (high - low), 0, 1) if high > low else np.zeros_like(depth)
+        images.append(Image.fromarray((colormaps["turbo"](scaled)[..., :3] * 255).round().astype(np.uint8)))
+    left = f"GT (Omega) image0, frame {goal_frame}" if images[0] is not None else "GT image0: padded"
+    overview = image_pair(*images, left, "Predicted image0 depth", (256, 256))
     overview.save(output / "goal_3d.png")
     return {"color_min": low, "color_max": high, "gt_available": target is not None,
-            "gt_source": "Omega pseudo-ground-truth on the annotated goal image"}
+            "gt_source": "Omega pseudo-ground-truth on the last sampled image0 frame"}
 
 
 def save_prediction(output, observed, prediction, config, source, gt):
@@ -351,8 +347,12 @@ def main():
     observed, valid, prompt, source, default_cache, reference = load_observation(args, config)
     condition = {}
     if args.text_cache or (not config.load_text_encoder and not args.text_encoder_path):
-        context, text_valid = TextEmbeddingCache(args.text_cache or default_cache, config.max_text_length,
-                                                 config.text_dim).get(prompt)
+        cache = TextEmbeddingCache(args.text_cache or default_cache, config.max_text_length, config.text_dim)
+        try:
+            context, text_valid = cache.get(prompt)
+        except FileNotFoundError as error:
+            raise FileNotFoundError(f"Missing cached embedding for {prompt!r} in {cache.directory}. "
+                                    "Precompute the prompt or provide --text-encoder-path and --tokenizer-path.") from error
         condition = {"text_embedding": context[None].to(args.device),
                      "text_valid": text_valid[None].to(args.device)}
     elif args.text_encoder_path:
@@ -380,8 +380,8 @@ def main():
         batch = {"observed_rgb": observed.to(args.device), "observed_valid": valid.to(args.device),
                  "condition_text": [prompt], **condition,
                  **{key: value.to(args.device) for key, value in load_action_condition(reference, config).items()}}
-        prediction = policy.predict_action_chunk(batch, seed=args.seed, return_normalized=True,
-                                                  return_world=True)
+        prediction = policy.predict_action_chunk(batch, seed=args.seed, codec=reference[0].action_codec,
+                                                  return_normalized=True, return_world=True)
     else:
         prediction = policy.predict_future(observed.to(args.device), [prompt], seed=args.seed,
                                             observed_valid=valid.to(args.device), **condition)

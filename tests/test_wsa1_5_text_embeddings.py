@@ -84,7 +84,7 @@ def test_episode_without_subtasks_uses_sidecar_task_in_training_and_precompute(t
     assert precompute(tmp_path) == 1
     rebuilt = WSA1_5Dataset(dataset.base, dataset.config, text_embedding_shape=(4, 8))
     assert rebuilt[0]["condition_text"] == prompt and not rebuilt[0]["metadata_valid"]
-    assert not rebuilt[0]["targets"]["goal_view_valid"].any()
+    assert rebuilt[0]["targets"]["goal_view_valid"].all()
 
 
 @pytest.mark.parametrize("enable_action", [False, True])
@@ -155,7 +155,7 @@ def test_multiple_original_tasks_follow_actual_frame_task_indices(tmp_path, monk
         task = "knit" if index < 20 else "pull"
         assert sample["condition_text"] == condition_text({"task_instruction": task})
         assert sample["text_valid"].any() and not sample["metadata_valid"]
-        assert not sample["targets"]["goal_view_valid"].any()
+        assert sample["targets"]["goal_view_valid"].item() == (index + rebuilt.config.future_frames < 40)
 
 
 @pytest.mark.parametrize("batch_size", [1, 2, 8])

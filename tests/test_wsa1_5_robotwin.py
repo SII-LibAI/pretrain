@@ -33,7 +33,7 @@ def test_task_indices_follow_the_existing_evaluation_entry():
 
 
 def codec_fixture(tmp_path, mode="delta"):
-    cfg = action_config(state_dim=16, action_dim=16, action_mode=mode, history_frame_stride=2)
+    cfg = action_config(action_mode=mode, history_frame_stride=2)
     mean = [1.] * 14
     mean[6] = mean[13] = .5
     stats = {key: {"mean": mean.copy(), "std": [2.] * 14} for key in ("observation.state", "action")}
@@ -68,7 +68,7 @@ class RecordingPolicy:
     def predict_action_chunk(self, batch, *, codec, raw_state, seed):
         self.calls.append((batch, raw_state, seed))
         assert "targets" not in batch and "history_rgb" in batch
-        return codec.decode(torch.zeros(1, self.config.action_chunk_size, self.config.action_dim), raw_state)
+        return codec.decode(torch.zeros(1, self.config.action_chunk_size, self.config.max_action_dim), raw_state)
 
 
 def test_observation_matches_training_layout_and_codec(tmp_path):
@@ -84,7 +84,7 @@ def test_observation_matches_training_layout_and_codec(tmp_path):
     torch.testing.assert_close(canvas, expected[0])
     torch.testing.assert_close(batch["state"][0], codec.encode({key: value[0] for key, value in raw.items()})["state"])
     torch.testing.assert_close(raw["observation.state"][0], torch.from_numpy(obs["joint_action"]["vector"]))
-    assert not batch["state"][0, [6, 14]].any()
+    assert not batch["state"][0, [15, 17]].any()
     del obs["observation"]["right_camera"]
     missing, _, _ = build_observation(obs, codec, keys, cfg)
     assert not missing["observed_valid"][:, :, 64:, 32:].any()
@@ -117,7 +117,7 @@ def test_replans_use_planning_state_history_and_reset(tmp_path, mode):
     assert not policy.calls[0][0]["history_valid"].any()
     assert policy.calls[1][0]["history_valid"][:, -1].all()
     assert policy.calls[1][0]["history_rgb"][0, -1, 0, 0, 0] == 1
-    assert policy.calls[1][0]["state"].shape == (1, 16)
+    assert policy.calls[1][0]["state"].shape == (1, 79)
     assert "Control Mode: joint" in policy.calls[0][0]["condition_text"][0]
     assert policy.calls[0][0]["condition_text"][0].endswith(f"Action Mode: {mode}")
     with pytest.raises(ValueError, match="reset"):
@@ -140,20 +140,16 @@ def test_external_stats_override_and_invalid_layout(tmp_path):
         load_codec(tmp_path, cfg, "aloha", path)
 
 
-def test_action_conversion_inverts_schema_and_clamps_only_grippers(tmp_path):
+def test_simulator_output_clamps_only_native_gripper_coordinates(tmp_path):
     cfg, codec, _ = codec_fixture(tmp_path)
     native = np.arange(14, dtype=np.float32)
     native[[6, 13]] = [-1, 2]
-    action = np.full(cfg.action_dim, 987., np.float32)
-    for lo, hi, start, end in codec.schema.action_reorder:
-        action[start:end] = native[lo:hi]
-    prepared = prepare_action(action, codec)
+    prepared = prepare_action(native, codec)
     expected = native.copy()
     expected[[6, 13]] = [0, 1]
     np.testing.assert_equal(prepared, expected)
-    assert prepared.shape == (14,) and action[6] == action[14] == 987
-    assert prepare_action(np.zeros(cfg.action_dim), codec).shape == (14,)
-    for bad in (np.full(cfg.action_dim, np.nan), np.zeros(14), np.zeros(13)):
+    assert prepared.shape == (14,) and native[6] == -1 and native[13] == 2
+    for bad in (np.full(14, np.nan), np.zeros(cfg.max_action_dim), np.zeros(13)):
         with pytest.raises(ValueError):
             prepare_action(bad, codec)
 
@@ -213,7 +209,7 @@ def test_external_text_encoder_is_lazy_frozen_and_reused(tmp_path, monkeypatch):
 
 def test_real_tiny_policy_generates_physical_14d_joint_action(tmp_path):
     cfg, codec, _ = codec_fixture(tmp_path)
-    policy = action_policy(state_dim=16, action_dim=16, history_frame_stride=2)
+    policy = action_policy(history_frame_stride=2)
     save_text(tmp_path / "cache", cfg)
     agent = WSA1_5Agent(policy, codec, text_cache=tmp_path / "cache")
     action, image = agent.step(observation(), "move")
@@ -368,10 +364,10 @@ def test_launcher_keeps_checkpoint_settings_and_paths(tmp_path, monkeypatch, sam
     assert options["--task-config"] == "demo_randomized" and "--policy-type" not in options
     assert "checkpoint with spaces" in options["--ckpt-path"]
     assert options["--action-mode"] == options["--dtype"] == "auto"
-    assert options["--infer-horizon"] == "0" and options["--text-device"] == "cpu"
+    assert options["--infer-horizon"] == "0" and options["--text-device"] == "cuda"
     assert options["--stats-path"].endswith("config.json")
     assert options["--robot-type"] == "robotwin"
-    assert options["--action-space"] == options["--control"] == "auto"
+    assert options["--control"] == "auto" and "--action-space" not in options
     assert options.get("--action-sampler-steps") == sampler_steps
     monkeypatch.setattr("sys.argv", command[2:])
     assert inference.parse_args().action_sampler_steps == (int(sampler_steps) if sampler_steps else None)
@@ -400,7 +396,7 @@ def test_multigpu_scheduler_forwards_wsa_defaults_and_collects_task_logs(tmp_pat
         assert "--policy-type" not in options
         assert options["--dtype"] == options["--action-mode"] == "auto"
         assert options["--infer-horizon"] == "0"
-        assert options["--action-sampler-steps"] == "20"
+        assert options["--action-sampler-steps"] == "7"
 
 
 @pytest.fixture

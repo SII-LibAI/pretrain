@@ -102,9 +102,9 @@ def test_joint_feature_interface_and_backward():
     pixel_valid = torch.ones(2, 1, 12, 10, dtype=torch.bool)
     prediction = policy.flow.velocity(obs, text, text_valid, rgb, motion,
                                       torch.zeros(2), torch.zeros(2), observed_valid=observation_valid,
-                                      future_3d=policy.future_3d, goal_view_valid=policy.observed_view_validity(pixel_valid))
+                                      future_3d=policy.future_3d, goal_view_valid=policy.observed_goal_validity(pixel_valid))
     features = prediction["3d"]
-    assert features[23].shape == (2, 3, 273, 2048)
+    assert features[23].shape == (2, 1, 273, 2048)
     features[23].square().mean().backward()
     grad = policy.future_3d.blocks[0].self_attn.q.weight.grad
     assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0
@@ -131,7 +131,7 @@ def test_existing_multi_dataset_and_weighted_dataloader(tmp_path, monkeypatch):
     batch = next(iter(loader))
     assert len(ds) == 80 and batch["observed_rgb"].shape[0] == 2
     assert "action" not in batch
-    assert not batch["targets"]["goal_view_valid"][:, 1:].any()
+    assert batch["targets"]["goal_view_valid"].shape == (2, 1)
 
 
 def test_mixing_metadata_uses_loaded_episode_offsets(tmp_path, monkeypatch):

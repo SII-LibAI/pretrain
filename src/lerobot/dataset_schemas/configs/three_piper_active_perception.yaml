@@ -1,0 +1,19 @@
+# 三臂 Piper，head 臂移动相机以主动观测。字段与 LeRobot V3 元数据一致。
+robot_type: three_piper_active_perception
+description: "三臂 Piper 主动感知，使用原始 20 维关节状态和动作"
+action_mode: joint
+state_dim: 20
+action_dim: 20
+
+# 左关节 6 + 左夹爪 1 + 右关节 6 + 右夹爪 1 + head 关节 6。
+# delta 模式对三组关节角减当前状态，夹爪保持绝对值。head 没有夹爪。
+action_mask_spec: [6, -1, 6, -1, 6]
+feature_mapping:
+  observation.state: [observation.state]
+  action: [action]
+
+# WSA1.5 的三视角画布使用主动视角作主视角，左右腕视角在下方。
+image_mapping:
+  observation.images.head.active_view: observation.images.image0
+  observation.images.left.wrist: observation.images.image1
+  observation.images.right.wrist: observation.images.image2

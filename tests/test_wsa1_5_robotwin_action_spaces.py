@@ -1,4 +1,4 @@
-"""RoboTwin EEF and joint data contracts without simulator dependencies."""
+"""RoboTwin WXYZ boundaries and the model's XYZW EEF targets."""
 import json
 from types import SimpleNamespace
 
@@ -6,42 +6,40 @@ import numpy as np
 import pytest
 import torch
 
-from evaluation.RoboTwin.wsa1_5.policy import WSA1_5Agent, load_codec
+from evaluation.RoboTwin.wsa1_5.policy import WSA1_5Agent, load_codec, prepare_action
+from lerobot.dataset_schemas import get_schema
+from lerobot.policies.wsa1_5.action_geometry import action_stats_metadata
 from test_wsa1_5_action import action_config
 
 
 class RecordingPolicy:
-    def __init__(self, config):
-        self.config, self.calls = config, []
+    def __init__(self, config, normalized):
+        self.config, self.normalized = config, normalized
 
     def reset(self):
         pass
 
     def predict_action_chunk(self, batch, *, codec, raw_state, seed):
-        self.calls.append((batch, raw_state))
-        return codec.decode(torch.zeros(1, self.config.action_chunk_size, self.config.action_dim), raw_state)
+        assert batch["state"].shape == (1, 79)
+        assert not batch["state"][:, 72:].any()
+        return codec.decode(self.normalized[None], raw_state)
 
 
-@pytest.mark.parametrize("action_space,dim", [("legacy", 16), ("unified72", 72)])
-def test_robotwin_endpose_statistics_and_control(tmp_path, monkeypatch, action_space, dim):
+@pytest.mark.parametrize("mode", ["abs", "delta"])
+def test_robotwin_endpose_statistics_and_control(tmp_path, monkeypatch, mode):
     from util_scripts import compute_norm_stats_multi as stats_script
 
     eef_key, eef_action_key = "observation.state.endpose", "observation.action.endpose"
-    current_eef = torch.tensor([1., 2., 3., 1., 0., 0., 0., .2, 4., 5., 6., 1., 0., 0., 0., .8])
-    future_eef = current_eef.clone()
-    future_eef[[0, 8]] += torch.tensor([.5, -.5])
-    future_eef[[7, 15]] = torch.tensor([.3, .7])
-    current_joint = torch.arange(14, dtype=torch.float32)
-    current_joint[[6, 13]] = torch.tensor([.2, .8])
-    obs = {"observation": {"head_camera": {"rgb": np.zeros((16, 16, 3), np.uint8)}},
-           "joint_action": {"vector": current_joint.numpy()}}
-    future_joint = current_joint.clone()
-    future_joint[[0, 7]] += torch.tensor([1., -1.])
-    future_joint[[6, 13]] = torch.tensor([.4, .6])
+    s = 2 ** -0.5
+    # Left anchor is +90 degrees around x; relative rotation is +90 degrees around y.
+    current_eef = torch.tensor([1., 2., 3., s, s, 0., 0., .2, 4., 5., 6., 1., 0., 0., 0., .8])
+    future_eef = torch.tensor([1.5, 2., 3., .5, .5, .5, .5, .3, 3.5, 5., 6., 1., 0., 0., 0., .7])
+    current_joint = torch.linspace(0, 1, 14)
+    future_joint = torch.linspace(1, 0, 14)
     state = {eef_key: current_eef, "observation.state": current_joint}
-    actions = {eef_action_key: future_eef[None], "action": future_joint[None]}
-    vectors = {**{key: value[None].repeat(3, 1) for key, value in state.items()},
-               **{key: value.repeat(3, 1) for key, value in actions.items()}}
+    actions = {eef_action_key: future_eef[None].expand(2, -1), "action": future_joint[None].expand(2, -1)}
+    vectors = {key: value[None].expand(3, -1) for key, value in state.items()}
+    vectors.update({key: value[:1].expand(3, -1) for key, value in actions.items()})
 
     class Columns:
         def select(self, indices):
@@ -52,37 +50,72 @@ def test_robotwin_endpose_statistics_and_control(tmp_path, monkeypatch, action_s
                            episodes={"dataset_from_index": [0], "dataset_to_index": [3]})
     monkeypatch.setattr(stats_script, "LeRobotDataset",
                         lambda _: SimpleNamespace(meta=meta, hf_dataset=Columns(), num_episodes=1))
-    stats = stats_script._compute_one_repo("clean", "delta", 2, action_space=action_space)["payload"]
-    assert stats[eef_action_key]["mean"][0] == pytest.approx(.5)
-    assert stats[eef_action_key]["mean"][3] == 1
+    stats = stats_script._compute_one_repo("clean", mode, 2, action_space="unified72")["payload"]
+    expected_rotation = torch.tensor([0, s, 0, s] if mode == "delta" else [.5, .5, .5, .5])
+    torch.testing.assert_close(torch.tensor(stats[eef_action_key]["mean"][3:7]), expected_rotation)
+    assert stats[eef_action_key]["mean"][0] == pytest.approx(.5 if mode == "delta" else 1.5)
     assert stats[eef_action_key]["mean"][7] == pytest.approx(.3)
     assert stats[eef_action_key]["count"] == 5
-    if action_space == "unified72":
-        assert stats["action"]["mean"][0] == pytest.approx(1.)
-        assert stats["action"]["mean"][6] == pytest.approx(.4)
-    else:
-        assert set(stats) == {eef_key, eef_action_key}
-    stats = {key: {"mean": value["mean"], "std": [1.] * len(value["mean"])} for key, value in stats.items()}
-    (tmp_path / "stats.json").write_text(json.dumps({"robotwin": stats}), encoding="utf-8")
-    cfg = action_config(action_space=action_space, state_dim=dim, action_dim=dim, load_text_encoder=True)
+    stats = {key: {"mean": value["mean"], "std": [.3] * len(value["mean"])} for key, value in stats.items()}
+
+    cfg = action_config(action_mode=mode, action_chunk_size=2, load_text_encoder=True)
+    path = tmp_path / "stats.json"
+    path.write_text(json.dumps({"robotwin": stats}), encoding="utf-8")
+    with pytest.raises(ValueError, match="recompute"):
+        load_codec(tmp_path, cfg, "robotwin")
+    for key in actions:
+        stats[key].update(action_stats_metadata(get_schema("robotwin"), mode))
+    path.write_text(json.dumps({"robotwin": stats}), encoding="utf-8")
     codec = load_codec(tmp_path, cfg, "robotwin")
-    obs["endpose"] = {"left_endpose": current_eef[:7], "left_gripper": float(current_eef[7]),
-                      "right_endpose": current_eef[8:15], "right_gripper": float(current_eef[15])}
-    policy = RecordingPolicy(cfg)
-    agent = WSA1_5Agent(policy, codec, control="eef")
+    normalized = codec.encode(state, actions)["action"]
+    assert normalized.shape == (2, 79) and not normalized[:, 72:].any()
+    assert not codec.action_dims_valid[72:].any()
+    normalized[:, 72:] = 42
+    obs = {"observation": {"head_camera": {"rgb": np.zeros((16, 16, 3), np.uint8)}},
+           "endpose": {"left_endpose": current_eef[:7], "left_gripper": float(current_eef[7]),
+                       "right_endpose": current_eef[8:15], "right_gripper": float(current_eef[15])},
+           "joint_action": {"vector": current_joint}}
+    agent = WSA1_5Agent(RecordingPolicy(cfg, normalized), codec, control="eef")
     assert agent.action_type == "ee"
     result, _ = agent.step(obs, "move")
-    expected = future_eef.numpy().copy()
-    if action_space == "unified72":
-        expected[[7, 15]] = future_joint[[6, 13]].numpy()
-        joint_agent = WSA1_5Agent(policy, codec, control="joint")
-        assert joint_agent.action_type == "qpos"
-        joint, _ = joint_agent.step(obs, "move")
-        np.testing.assert_allclose(joint, future_joint.numpy(), atol=1e-6)
-        assert set(policy.calls[-1][1]) == set(state)
-        assert "Control Mode: joint_and_endpose_effector" in policy.calls[-1][0]["condition_text"][0]
-    else:
-        with pytest.raises(ValueError, match="unavailable"):
-            WSA1_5Agent(policy, codec, control="joint")
-        assert set(policy.calls[-1][1]) == {eef_key}
-    np.testing.assert_allclose(result, expected, atol=1e-6)
+    future_eef[[7, 15]] = future_joint[[6, 13]]
+    np.testing.assert_allclose(result, future_eef.numpy(), atol=1e-6)
+    joint_agent = WSA1_5Agent(RecordingPolicy(cfg, normalized), codec, control="joint")
+    result, _ = joint_agent.step(obs, "move")
+    np.testing.assert_allclose(result, future_joint.numpy(), atol=1e-6)
+
+
+def test_unified_robotwin_decodes_eef_and_joint_with_shared_grippers(tmp_path):
+    schema = get_schema("robotwin").for_action_space("unified72")
+    state_keys, action_keys = schema.get_state_keys(), schema.get_action_keys()
+    stats = {key: {"mean": [0.] * dim, "std": [1.] * dim} for keys in (state_keys, action_keys)
+             for key, dim in zip(keys, (16, 14), strict=True)}
+    for key in action_keys:
+        stats[key].update(action_stats_metadata(schema, "delta"))
+    (tmp_path / "stats.json").write_text(json.dumps(stats), encoding="utf-8")
+    cfg = action_config()
+    codec = load_codec(tmp_path, cfg, "robotwin")
+    eef_state = torch.tensor([1., 2., 3., 1., 0., 0., 0., .1] * 2)
+    eef_target = torch.tensor([2., 2., 3., .5, .5, .5, .5, .2] * 2)
+    joint = torch.arange(14, dtype=torch.float32)
+    joint[[6, 13]] = torch.tensor([.3, .8])
+    state = dict(zip(state_keys, (eef_state, torch.zeros_like(joint)), strict=True))
+    action = dict(zip(action_keys, (eef_target[None], joint[None]), strict=True))
+    normalized = codec.encode(state, action)["action"]
+    assert normalized.shape == (1, 79) and not codec.action_dims_valid[72:].any()
+    decoded = codec.decode(normalized, state)[0].numpy()
+    np.testing.assert_allclose(prepare_action(decoded, codec, "joint"), joint.numpy(), atol=1e-6)
+    eef_target[[7, 15]] = joint[[6, 13]]
+    np.testing.assert_allclose(prepare_action(decoded, codec, "eef"), eef_target.numpy(), atol=1e-6)
+
+
+def test_robotwin_precomputes_joint_and_eef_prompt(tmp_path, monkeypatch):
+    from datasets import Dataset
+    from util_scripts import precompute_wsa1_5_text_embeddings as precompute
+
+    (tmp_path / "meta").mkdir()
+    (tmp_path / "meta/info.json").write_text('{"robot_type": "robotwin"}', encoding="utf-8")
+    episodes = Dataset.from_dict({"episode_index": [0], "tasks": [["move"]]})
+    monkeypatch.setattr(precompute, "load_episodes", lambda _: episodes)
+    prompts = precompute.dataset_prompts(tmp_path, enable_action=True)
+    assert len(prompts) == 1 and "Control Mode: joint_and_endpose_effector" in prompts[0]

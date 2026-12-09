@@ -47,20 +47,18 @@ def test_unsigned_indices_cannot_wrap_to_negative(tmp_path, monkeypatch, value):
 
 
 @pytest.mark.parametrize("annotations", [True, False])
-def test_far_goal_is_a_separate_request_and_has_compact_storage(tmp_path, monkeypatch, annotations):
+def test_goal_reuses_rgb_tail_and_has_compact_storage(tmp_path, monkeypatch, annotations):
     dataset, seen = make_data(tmp_path, monkeypatch, annotations=annotations, future_frames=4)
     sample = dataset[0]
-    # Window 0..4; annotated goal is 9, unannotated samples need no endpoint read.
+    # Only the RGB and motion windows are decoded.
     assert seen[0][1] == pytest.approx([2 + i / 30 for i in range(5)])
     assert seen[1][1] == pytest.approx([2 + i / 30 for i in range(1, 5)])
-    assert len(seen) == (3 if annotations else 2)
-    if annotations:
-        assert seen[2][1] == pytest.approx([2 + 9 / 30])
+    assert len(seen) == 2
     batch = wsa1_5_collate([sample])
     for view in batch["targets"]["goal_rgb_views"][0]:
         assert view.untyped_storage().nbytes() == view.numel() * view.element_size()
         assert view.storage_offset() == 0
-    assert sample["targets"]["goal_view_valid"].tolist() == [annotations, False, False]
+    assert sample["targets"]["goal_view_valid"].tolist() == [True]
 
 
 def test_near_goal_is_reused_without_exporting_video_storage(tmp_path, monkeypatch):
@@ -70,7 +68,7 @@ def test_near_goal_is_reused_without_exporting_video_storage(tmp_path, monkeypat
     goal = sample["targets"]["goal_rgb_views"][0]
     assert goal.untyped_storage().nbytes() == goal.numel() * goal.element_size()
     assert goal.storage_offset() == 0
-    torch.testing.assert_close(goal, torch.full_like(goal, (2 + 9 / 30) / 4))
+    torch.testing.assert_close(goal, torch.full_like(goal, (2 + 39 / 30) / 4))
 
 
 @pytest.mark.parametrize("workers", [0, 2])

@@ -45,10 +45,9 @@ class WSA1_5Config(PreTrainedConfig):
     enable_rgb: bool = True
     enable_motion: bool = True
     enable_3d_queries: bool = True  # Expert/query existence, including zero-loss ablations.
-    enable_3d: bool | None = None  # Legacy query flag, normalized into enable_3d_queries.
     lambda_rgb: float = 1.0
     lambda_motion: float = 1.0
-    lambda_3d: float = 1.0  # Zero skips teacher construction, endpoint loading and 3D loss.
+    lambda_3d: float = 1.0  # Zero skips teacher targets and distillation.
     feature_mse_weight: float = 1.0
     feature_cosine_weight: float = 1.0
     freeze_rgb: bool = False
@@ -74,10 +73,8 @@ class WSA1_5Config(PreTrainedConfig):
     scheduler_decay_steps: int = 600000
     scheduler_decay_lr_ratio: float = 0.1
     enable_action: bool = False
-    action_space: str = "legacy"  # unified72: EEF14, grippers4, hands40, arm joints14.
-    active_head: bool = False  # Append 7D head EEF to the unified state and action.
-    state_dim: int | None = None
-    action_dim: int | None = None
+    max_state_dim: int = 79
+    max_action_dim: int = 79
     action_hidden_dim: int = 1024
     action_ffn_dim: int = 4096
     action_num_layers: int | None = None  # None follows the world backbone depth.
@@ -105,21 +102,12 @@ class WSA1_5Config(PreTrainedConfig):
         super().__post_init__()
         if type(self.enable_action) is not bool:
             raise TypeError("enable_action must be boolean")
-        if self.action_space not in {"legacy", "unified72"}:
-            raise ValueError("action_space must be legacy or unified72")
-        if type(self.active_head) is not bool:
-            raise TypeError("active_head must be boolean")
-        if self.active_head and self.action_space != "unified72":
-            raise ValueError("active_head requires action_space=unified72")
-        unified_dim = 79 if self.active_head else 72
-        if self.action_space == "unified72" and (
-            not self.enable_action or self.state_dim != unified_dim or self.action_dim != unified_dim
-        ):
-            raise ValueError(f"unified72 requires enable_action=true and state_dim=action_dim={unified_dim}")
         if self.sparse_frame_encoding not in {"joint", "independent"}:
             raise ValueError("sparse_frame_encoding must be joint or independent")
+        if any(type(width) is not int or width != 79 for width in (self.max_state_dim, self.max_action_dim)):
+            raise ValueError("WSA1.5 requires 79D state/action: unified72 plus 7D head EEF")
         if self.enable_action:
-            for name in ["state_dim", "action_dim", "action_hidden_dim", "action_ffn_dim", "action_chunk_size",
+            for name in ["action_hidden_dim", "action_ffn_dim", "action_chunk_size",
                          "action_frame_stride", "action_sampler_steps", "history_frame_stride",
                          "rgb_lora_rank", "rgb_lora_alpha"]:
                 if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
@@ -144,23 +132,14 @@ class WSA1_5Config(PreTrainedConfig):
                 raise ValueError("Action loss weight must be non-negative and LR/flow shift positive")
             if not 0 <= self.rgb_lora_dropout < 1 or not self.rgb_lora_target_modules:
                 raise ValueError("Invalid RGB LoRA dropout or empty target modules")
-            if not self.enable_3d_queries:
-                raise ValueError("Action generation requires predicted Goal 3D queries")
         TemporalLayout(future_frames=self.future_frames)
         if self.n_obs_steps != 1:
             raise ValueError("Only one observed RGB timepoint is supported")
         for name in ["trainable_weights_fp32", "load_text_encoder"]:
             if type(getattr(self, name)) is not bool:
                 raise TypeError(f"{name} must be boolean")
-        if self.enable_3d is not None:
-            if type(self.enable_3d) is not bool:
-                raise ValueError("enable_3d must be boolean when supplied")
-            self.enable_3d_queries = self.enable_3d
-            self.enable_3d = None
         if type(self.enable_3d_queries) is not bool:
             raise ValueError("3D query switch must be boolean")
-        if self.enable_action and not self.enable_3d_queries:
-            raise ValueError("Action generation requires predicted Goal 3D queries")
         scalars = ["lambda_rgb", "lambda_motion", "lambda_3d", "feature_mse_weight", "feature_cosine_weight",
                    "rgb_lr", "motion_lr", "goal_lr", "heads_lr", "optimizer_weight_decay", "flow_shift",
                    "scheduler_decay_lr_ratio"]
@@ -291,10 +270,8 @@ class WSA1_5DatasetConfig(DatasetConfig):
     motion_log_every: int = 1000000
     video_decode_threads: int = 1
     prefetch_factor: int = 2
-    use_subtask: bool = False  # Controls subtask text, segments and endpoints in both stages.
-    allow_endframe_3d: bool = False  # Both stages may use the episode endpoint without a valid subtask.
-    embodiments: list[str] = field(default_factory=list)  # Empty selects every available IK embodiment.
-    retarget_stats_dir: str | None = None
+    use_subtask: bool = False  # Use the current subtask as additional text conditioning.
+    retarget_stats_dir: str | None = None  # Training stats for the fully valid human EEF windows.
     idle_motion_threshold: float | None = None  # Wrist XYZ threshold in annotation units; None disables filtering.
     idle_rotation_threshold: float = DEFAULT_IDLE_ROTATION_THRESHOLD  # Mean wrist rotation in rad/s.
     annotation_row_group_cache_size: int = 2
@@ -304,8 +281,6 @@ class WSA1_5DatasetConfig(DatasetConfig):
 
     def __post_init__(self):
         super().__post_init__()
-        if len(set(self.embodiments)) != len(self.embodiments):
-            raise ValueError("embodiments contains duplicate names")
         if self.annotation_row_group_cache_size < 0:
             raise ValueError("annotation_row_group_cache_size must be non-negative")
         if self.idle_motion_threshold is not None and (
@@ -314,8 +289,8 @@ class WSA1_5DatasetConfig(DatasetConfig):
             raise ValueError("idle_motion_threshold must be finite and positive")
         if not math.isfinite(self.idle_rotation_threshold) or self.idle_rotation_threshold <= 0:
             raise ValueError("idle_rotation_threshold must be finite and positive (rad/s)")
-        if type(self.use_subtask) is not bool or type(self.allow_endframe_3d) is not bool:
-            raise TypeError("use_subtask and allow_endframe_3d must be boolean")
+        if type(self.use_subtask) is not bool:
+            raise TypeError("use_subtask must be boolean")
         if type(self.image_augment) is not bool or type(self.object_paste) is not bool:
             raise TypeError("image_augment and object_paste must be boolean")
         if (self.image_augment or self.object_paste) and (
@@ -337,6 +312,8 @@ class WSA1_5DatasetConfig(DatasetConfig):
             raise ValueError("motion_log_every must be a non-negative integer")
         if len(self.view_names) != 3 or len(set(self.view_names)) != 3:
             raise ValueError("view_names must specify three distinct ordered schema views")
+        if self.view_names[0] != "observation.images.image0":
+            raise ValueError("The first view must be the schema's image0 main camera")
         if self.view_keys and len(self.view_keys) != 3:
             raise ValueError("view_keys must specify exactly three ordered source keys")
         present = [key for key in self.view_keys if key]

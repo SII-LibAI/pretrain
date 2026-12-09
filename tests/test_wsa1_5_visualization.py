@@ -46,7 +46,7 @@ def test_snapshot_saves_exact_prompt_images_and_masks_without_changing_rng(
     assert metadata["future_frame_valid"] == batch["future_frame_valid"][index].tolist()
     assert "action" not in metadata and "action_valid_mask" not in metadata
     assert metadata["observed_view_valid"] == [True, False, False]
-    assert metadata["goal_view_valid"] == [annotations, False, False]
+    assert metadata["goal_view_valid"] == [include_3d_targets]
     assert metadata["current_motion_valid"] == motion_present
     rgb = np.asarray(Image.open(directory / "rgb_current_future.png"))
     assert rgb.shape == (2 * (96 + 2) + 2, 4 * (32 + 2) + 2, 3)
@@ -62,9 +62,8 @@ def test_snapshot_saves_exact_prompt_images_and_masks_without_changing_rng(
     else:
         assert not motion.any()
     goal = np.asarray(Image.open(directory / "goal.png"))
-    assert goal.shape == (96, 32, 3)
-    assert bool(goal.any()) == annotations
-    assert not goal[64:].any()
+    assert goal.shape == ((16, 16, 3) if include_3d_targets else (96, 32, 3))
+    assert bool(goal.any()) == include_3d_targets
     torch.testing.assert_close(torch.random.get_rng_state(), torch_rng, rtol=0, atol=0)
     assert random.getstate() == python_rng
     torch.testing.assert_close(batch["observed_rgb"], observed, rtol=0, atol=0)
@@ -84,18 +83,15 @@ def test_snapshot_resolves_selected_repo_in_multi_dataset(tmp_path, monkeypatch)
     assert seen and all(path.startswith(str(second.root)) for path, _ in seen)
 
 
-@pytest.mark.parametrize("subtask,annotations,endframe,expected_frame", [
-    (False, True, True, 39), (False, False, True, 39), (True, False, True, 39),
-    (False, True, False, None), (True, True, True, 9),
-])
+@pytest.mark.parametrize("subtask,annotations", [(False, True), (False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("include_3d_targets", [False, True])
 def test_action_snapshot_respects_endframe_goal_and_validity(
-    tmp_path, monkeypatch, subtask, annotations, endframe, expected_frame, include_3d_targets
+    tmp_path, monkeypatch, subtask, annotations, include_3d_targets
 ):
     from test_wsa1_5_action import make_action_data
 
     dataset, seen = make_action_data(tmp_path / "data", monkeypatch, use_subtask=subtask,
-                                    annotations=annotations, allow_endframe=endframe)
+                                    annotations=annotations)
     dataset.config.rgb_height, dataset.config.rgb_width = 96, 32
     dataset.config.motion_height = dataset.config.motion_width = 32
     dataset.include_3d_targets = include_3d_targets
@@ -107,14 +103,14 @@ def test_action_snapshot_respects_endframe_goal_and_validity(
     assert metadata["action"] == batch["targets"]["action"][index].tolist()
     assert metadata["action_valid_mask"] == batch["targets"]["action_valid_mask"][index].tolist()
     goal = np.asarray(Image.open(directory / "goal.png"))
-    assert metadata["goal_view_valid"] == [expected_frame is not None, False, False]
+    expected_frame = 7 if index == 0 and include_3d_targets else None
+    assert metadata["goal_view_valid"] == [expected_frame is not None]
     assert metadata["metadata_valid"] == (subtask and annotations)
     if expected_frame is None:
         assert not goal.any()
     else:
         assert metadata["goal_timestamp"] == pytest.approx(expected_frame / 30)
-        assert (goal[:64] == round((2 + expected_frame / 30) / 4 * 255)).all()
-    assert not goal[64:].any()
+        assert (goal == round((2 + expected_frame / 30) / 4 * 255)).all()
     if include_3d_targets:
         assert all(path.endswith("observation.motion") for path, _ in seen)
 
@@ -127,7 +123,7 @@ def test_snapshot_saves_actual_batch_goal_instead_of_raw_video(tmp_path, monkeyp
     seen.clear()
     directory = save_training_sample(batch, dataset, tmp_path / "validation", 20)
     goal = np.asarray(Image.open(directory / "goal.png"))
-    assert (goal[:64] == 51).all() and not goal[64:].any()
+    assert goal.shape == (16, 16, 3) and (goal == 51).all()
     assert all(path.endswith("observation.motion") for path, _ in seen)
     assert (batch["targets"]["goal_rgb_views"][0][0] == 0.2).all()
 

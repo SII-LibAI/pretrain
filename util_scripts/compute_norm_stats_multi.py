@@ -14,6 +14,7 @@ from lerobot.datasets.retarget_actions import action_offsets
 from lerobot.dataset_schemas import get_schema
 from lerobot.utils.constants import OBS_STATE, ACTION, HF_LEROBOT_HOME
 from lerobot.datasets.utils import write_json
+from lerobot.policies.wsa1_5.action_geometry import action_stats_metadata, eef_to_xyzw, transform_action
 
 
 def parse_args():
@@ -55,8 +56,7 @@ def parse_args():
     )
 
     p.add_argument("--stride", type=int, default=1, help="Match policy.action_frame_stride (default: 1).")
-    p.add_argument("--action_space", "--action-space", choices=("legacy", "unified72"), default="legacy",
-                   help="Select native state/action fields and the delta mask used in training.")
+    p.add_argument("--action-space", choices=("legacy", "unified72"), default="legacy")
     p.add_argument("--output_file", type=Path, default=None, help="Write the exact stats.json path used by training.")
     return p.parse_args()
 
@@ -72,7 +72,9 @@ class RunningStats:
         self._max = None
 
     def update(self, batch: torch.Tensor) -> None:
-        batch = batch.to(torch.float32)
+        batch = batch.to(torch.float64)
+        if not torch.isfinite(batch).all():
+            raise ValueError("Non-finite input to normalization statistics")
 
         if batch.ndim == 1:
             batch = batch[:, None]
@@ -150,10 +152,10 @@ class RunningStats:
         if p["count"] == 0:
             return rs
         rs._count = int(p["count"])
-        rs._mean = torch.tensor(p["mean"], dtype=torch.float32)
-        rs._mean_of_squares = torch.tensor(p["mean_sq"], dtype=torch.float32)
-        rs._min = torch.tensor(p["min"], dtype=torch.float32)
-        rs._max = torch.tensor(p["max"], dtype=torch.float32)
+        rs._mean = torch.tensor(p["mean"], dtype=torch.float64)
+        rs._mean_of_squares = torch.tensor(p["mean_sq"], dtype=torch.float64)
+        rs._min = torch.tensor(p["min"], dtype=torch.float64)
+        rs._max = torch.tensor(p["max"], dtype=torch.float64)
         return rs
 
     def get_statistics(self) -> dict:
@@ -171,23 +173,22 @@ class RunningStats:
         }
 
 
-def _compute_one_repo(repo_id: str, action_mode: str, chunk_size: int, stride: int = 1,
-                      action_space: str = "legacy") -> dict:
+def _compute_one_repo(repo_id: str, action_mode: str, chunk_size: int, stride: int = 1, action_space="legacy") -> dict:
     """Worker: compute stats for one repo, return serializable payload."""
     offsets = torch.from_numpy(action_offsets(chunk_size, stride))
     dataset = LeRobotDataset(repo_id)
     robot_type = dataset.meta.robot_type
 
     schema = get_schema(robot_type).for_action_space(action_space)
-    mask = schema.action_mask
-    mapping = schema.feature_mapping
+    state_keys, action_keys = schema.get_state_keys(), schema.get_action_keys()
 
     keys = list(dataset.meta.features.keys())
     for k in dataset.meta.video_keys + dataset.meta.image_keys:
         if k in keys:
             keys.remove(k)
+    if schema.eef_quaternion_order or robot_type == "three_piper_active_perception":
+        keys = state_keys + action_keys
     if robot_type == "robotwin":
-        keys = schema.get_state_keys() + schema.get_action_keys()
         for key in keys:
             expected = 16 if key.endswith(".endpose") else 14
             if tuple(dataset.meta.features.get(key, {}).get("shape", ())) != (expected,):
@@ -215,28 +216,21 @@ def _compute_one_repo(repo_id: str, action_mode: str, chunk_size: int, stride: i
         curr_episode = dataset.hf_dataset.select(np.arange(from_idx, to_idx))
 
         # Current states occur once per anchor; actions use precisely the masked WSA windows.
-        for key in keys:
-            if key not in mapping[ACTION]:
-                val = torch.stack(curr_episode[key][:])
-                stats[key].update(val)
+        state_data = [torch.stack(curr_episode[k][:]).reshape(ep_len, -1) for k in state_keys]
+        state = eef_to_xyzw(torch.cat(state_data, dim=-1), schema.eef_quaternion_order, schema.eef_quaternion_starts)
+        for key, value in zip(state_keys, state.split([part.shape[-1] for part in state_data], -1), strict=True):
+            stats[key].update(value)
+        for key in set(keys) - set(state_keys) - set(action_keys):
+            stats[key].update(torch.stack(curr_episode[key][:]))
 
-        action = [torch.stack(curr_episode[k][:]) for k in mapping[ACTION]]
-        action = torch.cat([a if a.ndim > 1 else a[:, None] for a in action], dim=-1)
+        action_data = [torch.stack(curr_episode[k][:]).reshape(ep_len, -1) for k in action_keys]
+        action = eef_to_xyzw(torch.cat(action_data, dim=-1), schema.eef_quaternion_order, schema.eef_quaternion_starts)
         requested = torch.arange(ep_len)[:, None] + offsets[None]
         valid = requested < ep_len
         action_chunk = action[requested.clamp_max(ep_len - 1)]
-        if action_mode == "delta":
-            state = [torch.stack(curr_episode[k][:]) for k in mapping[OBS_STATE]]
-            state = [s if s.ndim > 1 else s[:, None] for s in state]
-            state = torch.cat(state, dim=-1)
-
-            action_chunk = action_chunk - torch.where(mask, state, 0)[:, None]
-        targets = action_chunk[valid]
-        sid = 0
-        for action_key in mapping[ACTION]:
-            eid = sid + dataset.meta.features[action_key]["shape"][0]
-            stats[action_key].update(targets[:, sid:eid])
-            sid = eid
+        targets = transform_action(action_chunk, state, schema, action_mode)[valid]
+        for key, value in zip(action_keys, targets.split([part.shape[-1] for part in action_data], -1), strict=True):
+            stats[key].update(value)
 
     payload = {k: stats[k].to_payload() for k in keys}
 
@@ -263,6 +257,7 @@ def compute_norm_stats_multi(cfg):
     repo_ids = cfg.repo_ids
     action_mode = cfg.action_mode
     chunk_size = cfg.chunk_size
+    action_space = getattr(cfg, "action_space", "legacy")
 
     print(f"---------- aggregate stats for {len(repo_ids)} datasets ----------")
     for rid in repo_ids:
@@ -275,7 +270,7 @@ def compute_norm_stats_multi(cfg):
             tqdm.tqdm(
                 pool.starmap(
                     _compute_one_repo,
-                    [(rid, action_mode, chunk_size, cfg.stride, cfg.action_space) for rid in repo_ids],
+                    [(rid, action_mode, chunk_size, getattr(cfg, "stride", 1), action_space) for rid in repo_ids],
                 ),
                 total=len(repo_ids),
                 desc="Computing per-repo stats",
@@ -334,15 +329,20 @@ def compute_norm_stats_multi(cfg):
             global_stats[k].merge(tmp)
 
     output_dict = {k: global_stats[k].get_statistics() for k in keys0}
+    schema = get_schema(robot_type).for_action_space(action_space)
+    for key in schema.get_action_keys():
+        output_dict[key].update(action_stats_metadata(schema, action_mode))
 
     # Output path
     group_name = _make_group_name(repo_ids)
     if cfg.output_dir:
         output_dir = Path(cfg.output_dir) / group_name
     else:
-        out_root = HF_LEROBOT_HOME / "stats"
-        output_dir = out_root / robot_type / action_mode / group_name
-    output_file = cfg.output_file or output_dir / "stats.json"
+        out_root = HF_LEROBOT_HOME / "stats" / robot_type
+        if action_space == "unified72":
+            out_root /= action_space
+        output_dir = out_root / action_mode / group_name
+    output_file = getattr(cfg, "output_file", None) or output_dir / "stats.json"
     output_file.parent.mkdir(parents=True, exist_ok=True)
     write_json(output_dict, output_file)
 
@@ -351,7 +351,7 @@ def compute_norm_stats_multi(cfg):
     print(f"action_mode: {action_mode}")
     print(f"chunk_size: {chunk_size}")
     print(f"group_name: {group_name}")
-    print(f"stride: {cfg.stride}")
+    print(f"stride: {getattr(cfg, 'stride', 1)}")
     print(f"output: {output_file}")
     print(f"total_frames (sum of episode lengths): {total_frames}")
     print(f"total_episodes: {total_episodes} (skipped: {skipped_episodes} empty episodes)")

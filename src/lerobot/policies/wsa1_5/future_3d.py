@@ -33,9 +33,9 @@ class Future3DExpert(nn.Module):
             raise ValueError("Invalid student feature layer mapping")
         self.hidden_dim, self.freq_dim = hidden_dim, freq_dim
         self.num_heads, self.attn_head_dim = heads, head_dim
-        slots = sinusoidal_embedding_1d(hidden_dim, torch.arange(819, dtype=torch.float32)).unsqueeze(0)
+        slots = sinusoidal_embedding_1d(hidden_dim, torch.arange(273, dtype=torch.float32)).unsqueeze(0)
         self.register_buffer("slot_pos_embed", slots, persistent=False)
-        inference_noise = torch.empty(1, 819, hidden_dim, dtype=torch.float32)
+        inference_noise = torch.empty(1, 273, hidden_dim, dtype=torch.float32)
         inference_noise.normal_(generator=torch.Generator().manual_seed(0))
         self.register_buffer("inference_noise_tokens", inference_noise, persistent=False)
         self.time_embedding = nn.Sequential(nn.Linear(freq_dim, hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, hidden_dim))
@@ -47,12 +47,12 @@ class Future3DExpert(nn.Module):
     def prepare(self, batch_size, view_valid, *, num_train_timesteps):
         if view_valid.dtype != torch.bool:
             raise TypeError("Observed view validity must be boolean")
-        if view_valid.shape != (batch_size, 3):
-            raise ValueError("3D query visibility requires the observed three-view mask")
+        if view_valid.shape != (batch_size, 1):
+            raise ValueError("3D query visibility requires the main-view mask [B,1]")
         weight = self.time_embedding[0].weight
         slots = self.slot_pos_embed.expand(batch_size, -1, -1).to(device=weight.device, dtype=weight.dtype)
         if self.training and torch.is_grad_enabled():
-            noise = torch.randn(batch_size, 819, self.hidden_dim, device=weight.device, dtype=weight.dtype)
+            noise = torch.randn_like(slots)
         else:
             noise = self.inference_noise_tokens.expand(batch_size, -1, -1).to(device=weight.device, dtype=weight.dtype)
         # WSA slot_noise defaults: slot scale 0.5, constant sigma 0.5, noise scale 0.5.
@@ -60,8 +60,8 @@ class Future3DExpert(nn.Module):
         timestep = tokens.new_full((batch_size,), 0.5 * num_train_timesteps)
         t = self.time_embedding(sinusoidal_embedding_1d(self.freq_dim, timestep))
         modulation = self.time_projection(t).reshape(batch_size, 6, self.hidden_dim)
-        freqs = precompute_freqs_cis(self.attn_head_dim, 819).to(tokens.device)[:, None]
-        return ExpertState(tokens, modulation, view_valid.repeat_interleave(273, dim=1), freqs)
+        freqs = precompute_freqs_cis(self.attn_head_dim, 273).to(tokens.device)[:, None]
+        return ExpertState(tokens, modulation, view_valid.expand(-1, 273), freqs)
 
     def project(self, captured):
         result = {}
@@ -69,7 +69,7 @@ class Future3DExpert(nn.Module):
             if student_layer not in captured or "G" not in captured[student_layer]:
                 raise ValueError(f"Missing student feature layer {student_layer}")
             hidden = captured[student_layer]["G"]
-            result[teacher_layer] = self.feature_heads[str(teacher_layer)](hidden).reshape(hidden.shape[0], 3, 273, -1)
+            result[teacher_layer] = self.feature_heads[str(teacher_layer)](hidden)[:, None]
         return result
 
 

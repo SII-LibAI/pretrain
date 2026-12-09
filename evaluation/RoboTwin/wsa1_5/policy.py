@@ -35,7 +35,7 @@ def load_codec(checkpoint, config, robot_type, stats_path=None):
     stats = json.loads(path.read_text(encoding="utf-8"))
     if robot_type in stats:
         stats = stats[robot_type]
-    schema = get_schema(robot_type).for_action_space(config.action_space)
+    schema = get_schema(robot_type).for_action_space("unified72")
     features = {}
     for state, action, dim in CONTROL_KEYS.values():
         if action not in schema.get_action_keys():
@@ -71,8 +71,8 @@ def build_observation(observation, codec, view_keys, config):
             raise ValueError("RoboTwin camera RGB must be uint8 [H,W,3]")
         views.append(torch.from_numpy(np.ascontiguousarray(image)).permute(2, 0, 1)[None].float() / 255)
         flags.append(True)
-    if not any(flags):
-        raise ValueError("RoboTwin observation has no valid RGB camera")
+    if not flags[0]:
+        raise ValueError("RoboTwin observation requires the main image0 camera")
     canvas, valid = compose_rgb_views(views, torch.tensor(flags), config.rgb_height, config.rgb_width)
     raw_state = {}
     if JOINT_STATE in codec.state_keys:
@@ -94,31 +94,18 @@ def build_observation(observation, codec, view_keys, config):
 
 
 def prepare_action(action, codec, control="auto"):
-    """Undo schema padding/reorder after ActionCodec returns absolute physical targets."""
+    """Apply simulator limits to unpadded physical targets from ActionCodec."""
     action = np.asarray(action, dtype=np.float32).copy()
-    if action.shape != (codec.config.action_dim,) or not np.isfinite(action).all():
-        raise ValueError("WSA action must be a finite vector matching checkpoint action_dim")
+    if action.shape != (codec.action_size,) or not np.isfinite(action).all():
+        raise ValueError("RoboTwin requires a finite unpadded native action vector")
     control = select_control(codec, control)
     _, key, dim = CONTROL_KEYS[control]
-    offsets = dict(zip(codec.action_keys, np.cumsum([0, *codec.action_sizes[:-1]]), strict=True))
-    native = np.empty(sum(codec.action_sizes), dtype=np.float32)
-    covered = np.zeros(native.shape, dtype=bool)
-    mapping = codec.schema.action_reorder
-    if mapping is None:
-        mapping = [(0, len(native), 0, len(action))]
-    for lo, hi, start, end in mapping:
-        if covered[lo:hi].any():
-            raise ValueError("Cannot invert overlapping schema action source slices")
-        native[lo:hi] = action[start:end]
-        covered[lo:hi] = True
     grippers = [6, 13] if control == "joint" else [7, 15]
+    offsets = dict(zip(codec.action_keys, np.cumsum([0, *codec.action_sizes[:-1]]), strict=True))
     selection = offsets[key] + np.arange(dim)
     if control == "eef" and JOINT_ACTION in offsets:
-        # unified72 的末端控制使用与关节控制相同的夹爪目标。
         selection[grippers] = offsets[JOINT_ACTION] + np.array([6, 13])
-    if not covered[selection].all():
-        raise ValueError(f"Schema action reorder does not cover all RoboTwin {control} coordinates")
-    result = native[selection]
+    result = action[selection]
     result[grippers] = np.clip(result[grippers], 0, 1)
     if control == "eef":
         for quaternion in (result[3:7], result[11:15]):
@@ -163,8 +150,6 @@ class WSA1_5Agent:
             raise ValueError("WSA RoboTwin evaluation requires a WSA1.5 Action checkpoint")
         if args.action_mode not in (None, "auto", cfg.action_mode):
             raise ValueError("action_mode must match the saved checkpoint; use auto")
-        if getattr(args, "action_space", "auto") not in ("auto", cfg.action_space):
-            raise ValueError("action_space must match the saved checkpoint; use auto")
         if args.dtype not in (None, "auto", cfg.dtype):
             raise ValueError("dtype must match the saved checkpoint; use auto")
         if args.action_sampler_steps is not None:
@@ -186,8 +171,8 @@ class WSA1_5Agent:
             if data_cfg.get("use_subtask"):
                 logging.warning("RoboTwin evaluation uses the original task instruction; no ground-truth subtask/endpoint is supplied")
         policy = WSA1_5_Policy.from_pretrained(args.ckpt_path, config=cfg)
-        logging.info("[WSA eval] action_space=%s control=%s action_mode=%s dtype=%s history=%sx%s encoding=%s chunk=%s action_sampler_steps=%s",
-                     cfg.action_space, control, cfg.action_mode, cfg.dtype, cfg.num_history_frame, cfg.history_frame_stride,
+        logging.info("[WSA eval] control=%s action_mode=%s dtype=%s history=%sx%s encoding=%s chunk=%s action_sampler_steps=%s",
+                     control, cfg.action_mode, cfg.dtype, cfg.num_history_frame, cfg.history_frame_stride,
                      cfg.sparse_frame_encoding, cfg.action_chunk_size, cfg.action_sampler_steps)
         return cls(policy, codec, view_keys=view_keys, infer_horizon=args.infer_horizon,
                    text_cache=args.text_cache, text_encoder_path=args.text_encoder_path,
@@ -235,8 +220,7 @@ class WSA1_5Agent:
         batch = {key: value.to(self.device) for key, value in batch.items()}
         self.history.append(batch["observed_rgb"], batch["observed_valid"])
         if not self.actions:
-            text = action_prompt(instruction, self.codec.control_mode, self.config.action_mode,
-                                 embodiment=self.codec.embodiment_name if self.config.action_space == "unified72" else None)
+            text = action_prompt(instruction, self.codec.control_mode, self.config.action_mode)
             batch["condition_text"] = [text]
             batch.update(self.text_condition(text))
             if self.config.num_history_frame:
@@ -245,8 +229,8 @@ class WSA1_5Agent:
             actions = self.policy.predict_action_chunk(
                 batch, codec=self.codec, raw_state={key: value.to(self.device) for key, value in raw_state.items()},
                 seed=self.seed + self.replans)
-            if actions.shape != (1, self.config.action_chunk_size, self.config.action_dim):
-                raise ValueError("WSA prediction must be [1,action_chunk_size,checkpoint action_dim]")
+            if actions.shape != (1, self.config.action_chunk_size, self.codec.action_size):
+                raise ValueError("WSA physical predictions must be [1,action_chunk_size,native_action_dim]")
             self.actions.extend(prepare_action(value, self.codec, self.control)
                                 for value in actions[0, :self.horizon].float().cpu().numpy())
             self.replans += 1

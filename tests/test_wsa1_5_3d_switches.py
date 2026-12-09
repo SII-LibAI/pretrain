@@ -18,12 +18,6 @@ def test_3d_supervision_requires_queries_switch_and_positive_weight(queries, wei
     assert cfg.use_3d_supervision == (queries and weight > 0)
 
 
-@pytest.mark.parametrize("legacy", [True, False])
-def test_legacy_enable_3d_normalizes_into_query_switch(legacy):
-    cfg = WSA1_5Config(device="cpu", enable_3d=legacy)
-    assert cfg.enable_3d_queries is legacy and cfg.enable_3d is None
-
-
 @pytest.mark.parametrize("kwargs", [{"enable_3d_queries": False},
                                    {"lambda_3d": 0}, {"feature_mse_weight": 0, "feature_cosine_weight": 0}])
 def test_no_supervised_modality_is_rejected(kwargs):
@@ -72,7 +66,7 @@ def test_disabled_supervision_skips_teacher_targets_and_loss(monkeypatch, kwargs
     assert len(groups) == 2 and groups[-1] == groups[0]
     assert (result["goal_3d_features"] is not None) == queries
     if queries:
-        assert result["goal_3d_features"].shape == (1, 3, 273, 2048)
+        assert result["goal_3d_features"].shape == (1, 1, 273, 2048)
     else:
         assert not result["goal_3d_valid"].any()
     assert result["future_rgb"].shape == (1, 32, 3, 96, 32)
@@ -120,7 +114,7 @@ def test_factory_only_loads_endpoint_targets_for_supervision(tmp_path, monkeypat
     assert dataset.include_3d_targets == supervised
     assert ("goal_rgb_views" in sample["targets"]) == supervised
     assert ("goal_view_valid" in sample["targets"]) == supervised
-    assert len(seen[0][1]) == cfg.policy.future_frames + 1 + int(supervised)
+    assert len(seen[0][1]) == cfg.policy.future_frames + 1
     batch = wsa1_5_collate([sample, dataset[1]])
     assert ("goal_rgb_views" in batch["targets"]) == supervised
 

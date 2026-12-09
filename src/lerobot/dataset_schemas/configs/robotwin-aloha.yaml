@@ -33,4 +33,5 @@ image_mapping:
   observation.images.cam_left_wrist: observation.images.image1
   observation.images.cam_right_wrist: observation.images.image2
 action_mode: end_effector
+eef_quaternion_order: wxyz
 description: "AgileX ALOHA RobotWin dual-arm robot (end-effector pose)"

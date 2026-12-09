@@ -37,6 +37,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as output:
         --policy.tokenizer_path="${TOKENIZER_PATH:-$WAN_MODEL_PATH/google/umt5-xxl}"
         --policy.omega_checkpoint_path="${OMEGA_CHECKPOINT_PATH:-/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/DATASET/model/vggt-omega/vggt_omega_1b_256_text.pt}"
         --policy.enable_3d_queries="${ENABLE_3D_QUERIES:-true}"
+        --policy.future_frames="${FUTURE_FRAMES:-8}"
         --policy.lambda_rgb="${LAMBDA_RGB:-1.0}"
         --policy.enable_action=false
         --policy.lambda_motion="${LAMBDA_MOTION:-0.5}"
@@ -44,7 +45,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as output:
         --policy.feature_mse_weight="${FEATURE_MSE_WEIGHT:-1.0}"
         --policy.feature_cosine_weight="${FEATURE_COSINE_WEIGHT:-1.0}"
         --policy.dtype=bfloat16
-        --policy.load_text_encoder=true
+        --policy.load_text_encoder="${LOAD_TEXT_ENCODER:-true}"
         --policy.gradient_checkpointing=true
         --policy.gradient_accumulation_steps="${GRAD_ACCUM_STEPS:-1}"
         --policy.rgb_lr="${RGB_LR:-1e-4}"
@@ -56,6 +57,8 @@ with open(sys.argv[1], "w", encoding="utf-8") as output:
         --dataset.type=wsa1_5
         --dataset.root="$DATA_ROOT"
         --yaml_path="$DATASET_CONFIG_PATH"
+        --dataset.future_frames="${FUTURE_FRAMES:-8}"
+        --dataset.frame_stride="${FRAME_STRIDE:-4}"
         --dataset.video_backend="${VIDEO_BACKEND:-pyav}"
         --dataset.video_decode_threads="${VIDEO_DECODE_THREADS:-1}"
         --dataset.prefetch_factor="${PREFETCH_FACTOR:-2}"
@@ -74,6 +77,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as output:
         --wandb.enable="${WANDB_ENABLE:-true}"
         --wandb.mode="${WANDB_MODE:-offline}"
     )
+    [[ -z "${INIT_CHECKPOINT_PATH:-}" ]] || TRAIN_ARGS+=(--policy.init_checkpoint_path="$INIT_CHECKPOINT_PATH")
     [[ -z "${WEIGHT_RULES_PATH:-}" ]] || TRAIN_ARGS+=(--dataset.weight_rules_path="$WEIGHT_RULES_PATH")
     [[ -z "${IDLE_MOTION_THRESHOLD:-}" ]] || TRAIN_ARGS+=(--dataset.idle_motion_threshold="$IDLE_MOTION_THRESHOLD")
     [[ -z "${IDLE_ROTATION_THRESHOLD:-}" ]] || TRAIN_ARGS+=(--dataset.idle_rotation_threshold="$IDLE_ROTATION_THRESHOLD")

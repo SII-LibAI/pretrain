@@ -10,7 +10,7 @@ import torch.nn.functional as F
 WORLD_GROUPS = ("O", "R", "M", "G")
 GROUPS = (*WORLD_GROUPS, "A")
 VISIBLE = {"O": ("O",), "R": ("O", "R"), "M": ("O", "M"), "G": ("O", "R", "M", "G"),
-           "A": ("O", "G", "A")}
+           "A": ("O", "R", "M", "G", "A")}
 
 
 def build_causal_attention_mask(lengths: Mapping[str, int], *, valid_tokens=None, device=None):

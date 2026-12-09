@@ -29,21 +29,21 @@ class ActionExpert(nn.Module):
         super().__init__()
         self.config = config
         width = config.action_hidden_dim
-        self.action_encoder = nn.Linear(config.action_dim, width)
+        self.action_encoder = nn.Linear(config.max_action_dim, width)
         self.text_embedding = nn.Sequential(nn.Linear(config.text_dim, width), nn.GELU(approximate="tanh"),
                                             nn.Linear(width, width))
         self.time_embedding = nn.Sequential(nn.Linear(config.freq_dim, width), nn.SiLU(), nn.Linear(width, width))
         self.time_projection = nn.Sequential(nn.SiLU(), nn.Linear(width, width * 6))
         self.blocks = nn.ModuleList([DiTBlock(width, config.head_dim, config.num_heads, config.action_ffn_dim)
                                     for _ in range(config.action_num_layers or config.num_layers)])
-        self.head = nn.Linear(width, config.action_dim)
+        self.head = nn.Linear(width, config.max_action_dim)
         self.register_buffer("freqs", precompute_freqs_cis(config.head_dim, config.action_chunk_size)[:, None],
                              persistent=False)
         self.scheduler = WanContinuousFlowMatchScheduler(shift=config.action_flow_shift)
 
     def prepare(self, noisy, timestep, context, context_valid, valid=None):
         cfg = self.config
-        if noisy.ndim != 3 or noisy.shape[1:] != (cfg.action_chunk_size, cfg.action_dim):
+        if noisy.ndim != 3 or noisy.shape[1:] != (cfg.action_chunk_size, cfg.max_action_dim):
             raise ValueError("Action noise must be [B,action_chunk_size,action_dim]")
         if timestep.shape != (noisy.shape[0],) or context.shape[0] != noisy.shape[0]:
             raise ValueError("Action context/timestep batch mismatch")
@@ -254,7 +254,7 @@ class WorldFlow(nn.Module):
     def sample_latents(self, observed_latent, text, text_valid, *, rgb_shape=None, motion_shape=None,
                        motion_placeholder=None, seed=0, steps=20, observed_valid=None,
                        future_3d=None, goal_view_valid=None, return_features=False,
-                       action_expert=None, history_latent=None, history_valid=None):
+                       action_expert=None, action_dims_valid=None, history_latent=None, history_valid=None):
         """Joint denoising; optional 3D features come from the last mixed forward.
 
         Inputs are observations/text plus shapes/constants; there is no motion
@@ -284,8 +284,14 @@ class WorldFlow(nn.Module):
         if action_expert is not None:
             cfg = action_expert.config
             generator = torch.Generator(device=observed_latent.device).manual_seed(int(seed) + 2)
-            action = torch.randn(observed_latent.shape[0], cfg.action_chunk_size, cfg.action_dim,
+            action = torch.randn(observed_latent.shape[0], cfg.action_chunk_size, cfg.max_action_dim,
                                  generator=generator, device=observed_latent.device, dtype=torch.float32)
+            if action_dims_valid is not None:
+                require_bool(action_dims_valid, "Action dimension validity")
+                if action_dims_valid.shape != (cfg.max_action_dim,):
+                    raise ValueError("Action dimension validity must match max_action_dim")
+                action_dims_valid = action_dims_valid.to(action.device)
+                action = action.masked_fill(~action_dims_valid, 0)
             action_times, action_deltas = action_expert.scheduler.build_inference_schedule(steps, observed_latent.device, torch.float32)
         for index, (time, delta) in enumerate(zip(times, deltas, strict=True)):
             t = time.expand(observed_latent.shape[0])
@@ -310,6 +316,8 @@ class WorldFlow(nn.Module):
                 motion = self.scheduler.step(velocity["motion"], delta, motion)
             if action is not None:
                 action = action_expert.scheduler.step(velocity["action"], action_deltas[index], action)
+                if action_dims_valid is not None:
+                    action = action.masked_fill(~action_dims_valid, 0)
         if rgb is not None:
             rgb = torch.cat([observed_latent, rgb[:, :, 1:]], 2)
         if motion is not None:
