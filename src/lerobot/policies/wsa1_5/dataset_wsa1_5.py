@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,7 +21,7 @@ from torch.utils.data._utils.collate import default_collate
 
 from lerobot.dataset_schemas import get_registry, get_schema
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.datasets.retarget_actions import action_offsets, retarget_idle_bounds
+from lerobot.datasets.retarget_actions import HEAD_EEF_MASK, RetargetActionSource, action_offsets, retarget_idle_bounds
 from lerobot.transforms.core import NormalizeTransformFn
 
 from .action_geometry import action_stats_metadata, eef_from_xyzw, eef_to_xyzw, transform_action
@@ -329,34 +329,17 @@ class WSA1_5Dataset(Dataset):
         self.action_config = action_config
         self.action_codec = None
         self.retarget_source = None
-        self.head_codec = None
         if action_config is not None:
             if (Path(base.root) / "meta/annotations/action.parquet").is_file():
-                from lerobot.datasets.retarget_actions import HumanEEFActionSource, WSA_HEAD_SCHEMA
-
                 if not config.retarget_stats_dir:
-                    raise ValueError("Provide dataset.retarget_stats_dir for human EEF normalization")
-                self.retarget_source = HumanEEFActionSource(
+                    raise ValueError("Provide dataset.retarget_stats_dir for per-embodiment normalization")
+                self.retarget_source = RetargetActionSource(
                     base.root, action_config.action_chunk_size, stride=action_config.action_frame_stride,
-                    action_mode=action_config.action_mode,
+                    embodiments=config.embodiments or None, action_mode=action_config.action_mode, active_head=True,
                     idle_motion_threshold=config.idle_motion_threshold,
                     idle_rotation_threshold=config.idle_rotation_threshold,
                     stats_dir=config.retarget_stats_dir, row_group_cache_size=config.annotation_row_group_cache_size)
-                source = self.retarget_source
-                if source.valid_anchors.any():
-                    keys = ("observation.state", "action")
-                    meta = SimpleNamespace(robot_type=source.schema.robot_type,
-                                           features={key: {"shape": [source.spec.dim]} for key in keys},
-                                           stats=source.stats)
-                    self.action_codec = ActionCodec(meta, action_config, schema=source.schema)
-                    if source.head_stats is not None:
-                        head_dim = source.head_spec.dim
-                        head_meta = SimpleNamespace(robot_type=WSA_HEAD_SCHEMA.robot_type,
-                                                    features={key: {"shape": [head_dim]} for key in keys},
-                                                    stats=source.head_stats)
-                        head_config = SimpleNamespace(action_mode=action_config.action_mode,
-                                                      max_state_dim=head_dim, max_action_dim=head_dim)
-                        self.head_codec = ActionCodec(head_meta, head_config, schema=WSA_HEAD_SCHEMA)
+                self.retarget_codecs = {body: self._retarget_codec(body) for body in self.retarget_source.active_bodies}
             else:
                 self.action_codec = ActionCodec(base.meta, action_config)
         if type(include_3d_targets) is not bool:
@@ -463,7 +446,7 @@ class WSA1_5Dataset(Dataset):
             self.annotation_rows = self.retarget_source.rows_for_base(base)
             rows = self.annotation_rows[self.sample_indices]
             eligible = rows >= 0
-            eligible[eligible] = self.retarget_source.valid_anchors[rows[eligible]]
+            eligible[eligible] = self.retarget_source.candidate_masks[rows[eligible]] != 0
             self.sample_indices = self.sample_indices[eligible]
             self.segment_for_sample = self.segment_for_sample[eligible]
         if self.idle_bounds is not None or self.retarget_source is not None:
@@ -561,11 +544,7 @@ class WSA1_5Dataset(Dataset):
     @property
     def checkpoint_stats(self):
         if self.retarget_source is not None:
-            source = self.retarget_source
-            stats = {key: value for key, value in source.stats.items() if key != "training"}
-            if source.head_stats is not None:
-                stats[source.head_spec.name] = {key: value for key, value in source.head_stats.items() if key != "training"}
-            return stats
+            return self.retarget_source.stats
         return self.base.meta.stats.copy()
 
     def __len__(self):
@@ -707,23 +686,23 @@ class WSA1_5Dataset(Dataset):
         if self.retarget_source is not None:
             source = self.retarget_source
             row = self.annotation_rows[idx]
-            raw_state, raw_action = source.read_window(row)
+            candidates = source.candidates(row)
+            body = candidates[torch.randint(len(candidates), ()).item()]
+            codec = self.retarget_codecs[body]
+            raw_state, raw_action = source.read_window(body, row)
+            if source.head_spec is not None:
+                head, head_valid = source.read_head_window(row)
+                raw_state = np.concatenate((raw_state, head[0]))
+                raw_action = np.concatenate((raw_action, head[1:]), axis=-1)
             encoded = codec.encode({"observation.state": raw_state}, {"action": raw_action})
             mask = codec.action_dims_valid[None].expand(cfg.action_chunk_size, -1).clone()
             action = encoded.pop("action")
             if source.head_spec is not None:
-                poses, valid = source.read_head_window(row)
-                if valid[0]:
-                    steps = torch.from_numpy(valid[1:])
-                    if self.head_codec is None and steps.any():
-                        raise ValueError(f"{self.root}: missing active-head statistics for {source.head_spec.name}")
-                    if self.head_codec is not None:
-                        head = self.head_codec.encode({"observation.state": poses[0]},
-                                                      {"action": poses[1:][valid[1:]]} if steps.any() else None)
-                        encoded["state"][72:79] = head["state"]
-                        if steps.any():
-                            action[steps, 72:79] = head["action"]
-                            mask[steps, 72:79] = True
+                head_slots = slice(-source.head_spec.dim, None)
+                mask[:, head_slots] &= torch.from_numpy(head_valid[0] & head_valid[1:])[:, None]
+                action.masked_fill_(~mask, 0)
+                if not head_valid[0]:
+                    encoded["state"][head_slots] = 0
             targets.update(action=action, action_valid_mask=mask)
             return encoded
         entry = self.meta.episodes[segment.episode]
@@ -751,6 +730,28 @@ class WSA1_5Dataset(Dataset):
                 mask = valid[:, None] & codec.action_dims_valid[None]
         targets.update(action=action, action_valid_mask=mask)
         return state
+
+
+    def _retarget_codec(self, body):
+        source, cfg = self.retarget_source, self.action_config
+        spec = source.specs[body]
+        schema = source.schemas[body].for_action_space("unified72")
+        dim, stats = spec.dim, source.stats[spec.name]
+        keys = ("observation.state", "action")
+        if source.head_spec is not None:
+            head = source.head_spec
+            end = dim + head.dim
+            slot = [dim, end, cfg.max_action_dim - head.dim, cfg.max_action_dim]
+            schema = replace(schema, state_dim=end, action_dim=end,
+                             action_mask_spec=[*schema.action_mask_spec, *HEAD_EEF_MASK],
+                             state_reorder=[*schema.state_reorder, slot],
+                             action_reorder=[*schema.action_reorder, slot])
+            dim = end
+            head_stats = source.stats[head.name]
+            stats = {key: {field: [*stats[key][field], *head_stats[key][field]] for field in ("mean", "std")}
+                     for key in keys}
+        meta = SimpleNamespace(robot_type=schema.robot_type, features={key: {"shape": [dim]} for key in keys}, stats=stats)
+        return ActionCodec(meta, cfg, schema=schema)
 
 
 def wsa1_5_collate(samples):

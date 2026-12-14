@@ -38,13 +38,13 @@ bash launch/wsa_1_5_midtrain.sh
 | RGB | 头部当前帧与未来 8 帧一起经过因果 Wan VAE。双腕只取当前帧，默认先横向拼成条带再编码，再与头部当前 latent 拼为观测。未来 token 只为头部生成。 |
 | Motion | 用主视角 motion 视频作为目标，时间窗与 RGB 一致。缺失与越界位置按掩码处理。 |
 | 3D | 用真实未来末帧的主视角 RGB 提取冻结的 Omega 特征，默认目标时刻为 `t+32`。末帧是 padding 时屏蔽 3D 损失。 |
-| Action | 读当前 state 和标注的动作窗口，沿用 WSA1.5 的 79 维布局与 mask。合成人体标注读取 `human_eef`，有效的主动 head EEF 标注可监督末尾 7 维。 |
+| Action | 合成数据按完整有效窗口随机选一个 IK 本体，读取该本体动作并拼接双腕 `human_eef` 位姿。按本体归一化后映射到原有 79 维布局。有有效的 `action.head_eef` 时监督末尾 7 维。 |
 
 默认 RGB 画布高 384、宽 352。主视角高 256、宽 352。每个腕视角高 128、宽 176。Wan DiT 沿用 30 层、隐藏维 3072、FFN 14336、24 个注意力头、48 通道和 `1×2×2` patch。当前 RGB token 的 timestep 为 0，未来 RGB 使用 Flow Matching timestep。RGB 的 cross-attention 使用 task 文本，Action 保留 WSA1.5 的 state 投影和 MoT 路由。 [OpenHuman-WAM 视频参数](https://github.com/DAGroup-PKU/HumanNet/blob/Open-HumanWAM/humanwam_vanilla/configs/_base_/model_ia.yaml) · [多视角编码](https://github.com/DAGroup-PKU/HumanNet/blob/Open-HumanWAM/humanwam_vanilla/src/humanwam/models/wan22/fastwam.py)
 
 中训练默认 `PACKED_WRIST_ENCODE_SEPARATELY=false`，对应公开 W0 配置的双腕横拼编码。RoboTwin 后训练默认 `true`，对应官方 RoboTwin 的左右腕各自编码后再拼 latent。两个脚本都可用同一个变量覆盖默认值，checkpoint 保存实际采用的设置。 [W0 中训练配置](https://github.com/DAGroup-PKU/HumanNet/blob/Open-HumanWAM/humanwam_vanilla/configs/midtrain.yaml) · [RoboTwin 后训练配置](https://github.com/DAGroup-PKU/HumanNet/blob/Open-HumanWAM/humanwam_vanilla/configs/robotwin.yaml#L387-L394)
 
-合成 EEF 的旧归一化目录可作为入口。当前 loader 会核对 `human_eef` 统计对应的 schema、delta、32 步动作窗、stride 1 和 idle filtering 配置。如果目录里只有旧 IK 本体统计或元数据版本不匹配，按当前代码重算。混合原生机器人数据时还需对应的原生统计。
+沿用旧版按 IK 本体保存的统计目录。训练会核对动作表示、动作窗、stride 和 idle filtering 配置。如果统计与训练配置一致，可直接使用原文件。新增本体或更改配置时用以下命令重算。混入原生数据时使用相应的原生统计。
 
 ```bash
 ROOTS_FILE="$(mktemp)"
@@ -53,11 +53,11 @@ find -L "$DATA_ROOT" -type f -path '*/meta/annotations/action.parquet' -print |
     printf '%s\n' "${path%/meta/annotations/action.parquet}"
   done > "$ROOTS_FILE"
 
-export RETARGET_STATS_DIR="$PROJECT/stats/wsa15_human_eef_delta_h32_s1_active"
+export RETARGET_STATS_DIR="$PROJECT/stats/midtrain_delta_h32_s3_r1_active"
 PYTHONPATH="$PROJECT/src${PYTHONPATH:+:$PYTHONPATH}" \
-python util_scripts/compute_wsa1_5_human_eef_stats.py \
+python util_scripts/compute_synthetic_embodiment_stats.py \
   --dataset-roots-file "$ROOTS_FILE" --output-dir "$RETARGET_STATS_DIR" \
-  --action-mode delta --chunk-size 32 --stride 1 \
+  --action-space unified72 --active-head --action-mode delta --chunk-size 32 --stride 1 \
   --idle-motion-threshold 0.03 --idle-rotation-threshold 0.1
 ```
 

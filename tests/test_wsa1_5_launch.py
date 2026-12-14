@@ -149,6 +149,7 @@ def test_midtrain_launcher_online_human_eef_settings_and_resume(
 ):
     env = {**os.environ, "WSA_DRY_RUN": "1", "CONDA_PREFIX": "/tmp/wsa15-conda",
            "INIT_CHECKPOINT_PATH": "/tmp/stage1", "RETARGET_STATS_DIR": "/tmp/stats",
+           "EMBODIMENTS": '["piper"]',
            "DATASET_REPO_ID": "/tmp/native /tmp/human /tmp/umi",
            "ACTION_MODE": "delta", "ACTION_CHUNK_SIZE": "16", "ACTION_FRAME_STRIDE": "2",
            "SCHEDULER_WARMUP_STEPS": "2000", "SCHEDULER_DECAY_STEPS": "200000",
@@ -176,6 +177,7 @@ def test_midtrain_launcher_online_human_eef_settings_and_resume(
     assert config.policy.enable_action
     assert config.policy.max_action_dim == config.policy.max_state_dim == 79
     assert config.policy.load_text_encoder and config.dataset.retarget_stats_dir == "/tmp/stats"
+    assert config.dataset.embodiments == ["piper"]
     assert config.policy.action_mode == "delta"
     assert not any(arg.startswith("--dataset.action_mode") for arg in arguments)
     assert config.policy.openhuman_video_checkpoint == video_checkpoint

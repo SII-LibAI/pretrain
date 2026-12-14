@@ -102,22 +102,25 @@ bash launch/wsa_1_5_pretrain.sh
 
 ### 人类/UMI 中训练
 
-先对含 `human_eef` 的数据集计算统计。脚本默认也为有效的 head 标注生成统计。动作模式、窗口长度、动作步长和静止过滤阈值需与训练一致。
+先为合成数据计算逐本体统计。训练按窗口选择有效的 IK 本体，并拼接双腕 `human_eef` 位姿。动作模式、动作窗、步长和静止过滤阈值需与训练一致。
 
 ```bash
 export HUMAN_ROOT=/path/to/human_and_umi_data
-export RETARGET_STATS_DIR="$PWD/stats/wsa1_5_human_eef_delta"
+export RETARGET_STATS_DIR="$PWD/stats/wsa1_5_retarget_delta"
 export ACTION_MODE=delta ACTION_CHUNK_SIZE=32 ACTION_FRAME_STRIDE=1
 export IDLE_MOTION_THRESHOLD=0.03 IDLE_ROTATION_THRESHOLD=0.1
 
 repo_ids="$(bash util_scripts/discover_wsa1_5_datasets.sh "$HUMAN_ROOT")"
 read -r -a repos <<< "$repo_ids"
 for repo in "${repos[@]}"; do
-  printf '%s\n' "$HUMAN_ROOT/$repo"
-done > human_eef_roots.txt
+  if [[ -f "$HUMAN_ROOT/$repo/meta/annotations/action.parquet" ]]; then
+    printf '%s\n' "$HUMAN_ROOT/$repo"
+  fi
+done > retarget_roots.txt
 
-python util_scripts/compute_wsa1_5_human_eef_stats.py \
-  --dataset-roots-file human_eef_roots.txt --output-dir "$RETARGET_STATS_DIR" \
+python util_scripts/compute_synthetic_embodiment_stats.py \
+  --dataset-roots-file retarget_roots.txt --output-dir "$RETARGET_STATS_DIR" \
+  --action-space unified72 --active-head \
   --action-mode "$ACTION_MODE" --chunk-size "$ACTION_CHUNK_SIZE" --stride "$ACTION_FRAME_STRIDE" \
   --idle-motion-threshold "$IDLE_MOTION_THRESHOLD" --idle-rotation-threshold "$IDLE_ROTATION_THRESHOLD" \
   --num-workers 8
@@ -127,7 +130,7 @@ LOAD_TEXT_ENCODER=false USE_SUBTASK=true FUTURE_FRAMES=8 FRAME_STRIDE=4 \
 bash launch/wsa_1_5_midtrain.sh
 ```
 
-中训练默认从 Wan 初始化。设置 `INIT_CHECKPOINT_PATH=/path/to/stage1/pretrained_model` 可从本版世界模型初始化。混入原生动作数据时，原生数据集使用自己的 schema 和配套统计，`human_eef_roots.txt` 只列出合成数据集的根目录。中训练和 RoboTwin 微调的 launcher 默认 `FRAME_STRIDE=6`，本文示例显式设置为 `4`。
+OpenHuman-WAM 初始化和完整的中训练配置见 [中训练 README](README_WSA1_5_MIDTRAIN.md)。混入原生动作数据时，原生数据集使用自己的 schema 和配套统计。
 
 ### RoboTwin Clean 微调
 

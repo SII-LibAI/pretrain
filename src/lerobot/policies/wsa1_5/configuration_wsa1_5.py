@@ -287,7 +287,8 @@ class WSA1_5DatasetConfig(DatasetConfig):
     video_decode_threads: int = 1
     prefetch_factor: int = 2
     use_subtask: bool = False  # Use the current subtask as additional text conditioning.
-    retarget_stats_dir: str | None = None  # Training stats for the fully valid human EEF windows.
+    retarget_stats_dir: str | None = None  # One statistics file per retarget embodiment.
+    embodiments: list[str] = field(default_factory=list)
     idle_motion_threshold: float | None = None  # Wrist XYZ threshold in annotation units; None disables filtering.
     idle_rotation_threshold: float = DEFAULT_IDLE_ROTATION_THRESHOLD  # Mean wrist rotation in rad/s.
     annotation_row_group_cache_size: int = 2

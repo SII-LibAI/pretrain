@@ -10,23 +10,26 @@ import pytest
 import torch
 
 from lerobot.dataset_schemas import get_schema
-from lerobot.datasets.retarget_actions import HumanEEFActionSource, retarget_idle_bounds
+from lerobot.datasets.retarget_actions import HumanEEFActionSource, RetargetActionSource, retarget_idle_bounds
 from lerobot.policies.wsa1_5.dataset_wsa1_5 import WSA1_5Dataset
 from test_wsa1_5_action import action_config, action_policy
 from test_wsa1_5_dataset import FrameTable, make_data
-from util_scripts.compute_wsa1_5_human_eef_stats import compute_human_eef_stats, write_embodiment_stats
+from util_scripts.compute_wsa1_5_human_eef_stats import compute_human_eef_stats
+from util_scripts.compute_synthetic_embodiment_stats import compute_embodiment_stats, write_embodiment_stats
 from util_scripts.precompute_wsa1_5_text_embeddings import dataset_prompts
 
 
-def write_retarget(root, *, robot_type="egodex_v", invalid=None, head=False):
+def write_retarget(root, *, robot_type="egodex_v", invalid=None, head=False, two_bodies=False):
     frames = np.arange(40)
     payload = {"index": frames, "episode_index": np.zeros(40, dtype=int), "frame_index": frames}
-    # An IK-only label is present and must have no effect on the selected windows or statistics.
-    payload["action.piper"] = np.full((40, 16), 999.).tolist()
-    payload["action.piper_valid"] = [False] * 40
+    payload["action.piper"] = (frames[:, None] * 2 + np.arange(16)).tolist()
+    payload["action.piper_valid"] = [True] * 40
+    if two_bodies:
+        payload["action.ur7e"] = (frames[:, None] * 3 + np.arange(12)).tolist()
+        payload["action.ur7e_valid"] = (frames != 5).tolist()
     if head:
-        payload["head.eef"] = [[float(i), 0., 0., 0., 0., 0., 1.] for i in frames]
-        payload["head.eef_valid"] = (frames != 2).tolist()
+        payload["action.head_eef"] = [[float(i), 0., 0., 0., 0., 0., 1.] for i in frames]
+        payload["action.head_eef_valid"] = (frames != 2).tolist()
     for side, origin in (("right", 100), ("left", 200)):
         payload[f"human_eef.{side}.pos"] = (origin + frames[:, None] + np.arange(3)).tolist()
         payload[f"human_eef.{side}.rot"] = [[0., 0., 0., 1.]] * 40
@@ -42,12 +45,13 @@ def mid_config(**kwargs):
     return action_config(load_text_encoder=True, **kwargs)
 
 
-def retarget_dataset(root, monkeypatch, *, mode="delta", stride=1, robot_type="egodex_v", invalid=None):
+def retarget_dataset(root, monkeypatch, *, mode="delta", stride=1, robot_type="egodex_v", invalid=None, two_bodies=False):
     fixture, _ = make_data(root, monkeypatch, future_frames=4)
     fixture.base.hf_dataset["index"] = list(range(40))
     fixture.base.meta.robot_type = robot_type
-    write_retarget(root, robot_type=robot_type, invalid=invalid)
-    stats, _ = compute_human_eef_stats([root], chunk_size=4, stride=stride, action_mode=mode)
+    write_retarget(root, robot_type=robot_type, invalid=invalid, two_bodies=two_bodies)
+    stats, _ = compute_embodiment_stats([root], chunk_size=4, stride=stride, action_mode=mode,
+                                       action_space="unified72", active_head=True)
     write_embodiment_stats(root / "norm", stats)
     cfg = replace(fixture.config, use_subtask=False, action_mode=mode,
                   rgb_height=96, rgb_width=64, motion_height=32, motion_width=32,
@@ -58,36 +62,45 @@ def retarget_dataset(root, monkeypatch, *, mode="delta", stride=1, robot_type="e
 @pytest.mark.parametrize("mode", ["abs", "delta"])
 @pytest.mark.parametrize("stride", [1, 2])
 @pytest.mark.parametrize("robot_type", ["egodex_v", "egoverse_human_bimanual", "fastumi_single"])
-def test_training_and_stats_share_human_eef_windows(tmp_path, monkeypatch, mode, stride, robot_type):
+def test_training_and_stats_share_retarget_windows(tmp_path, monkeypatch, mode, stride, robot_type):
     ds = retarget_dataset(tmp_path, monkeypatch, mode=mode, stride=stride, robot_type=robot_type, invalid=("left", 10))
     source = ds.retarget_source
     windows = [[idx + i * stride for i in range(5)] for idx in range(40 - 4 * stride)]
     expected = [window[0] for window in windows if 10 not in window]
     assert ds.sample_indices.tolist() == expected
-    assert source.stats["action"]["count"] == len(expected) * 4
-    assert source.stats["action"]["mean"][7] == pytest.approx(.9)
-    assert source.stats["action"]["mean"][15] == pytest.approx(.1)
+    stats = source.stats[source.names[0]]
+    assert stats["action"]["count"] == len(expected) * 4
+    assert not (tmp_path / "norm" / source.names[0].replace("piper", "human_eef")).exists()
     first = ds[0]
-    codec = ds.action_codec
-    assert first["state"].shape == (79,) and not first["state"][17:].any()
+    codec = ds.retarget_codecs[0]
+    assert first["state"].shape == (79,)
     assert first["targets"]["action_valid_mask"][0].tolist() == codec.action_dims_valid.tolist()
+    assert first["targets"]["action_valid_mask"][:, 58:64].all()
     assert first["condition_text"] in dataset_prompts(tmp_path)
-    state, raw = source.read_window(0)
+    state, raw = source.read_window(0, 0)
     result = codec.decode(first["targets"]["action"], {"observation.state": state})
     torch.testing.assert_close(result, torch.from_numpy(raw))
-    assert first["state"][0] != first["state"][8] or source.stats["observation.state"]["mean"][0] < source.stats["observation.state"]["mean"][8]
-    assert codec.schema.action_reorder == [[8, 15, 0, 7], [0, 7, 7, 14], [15, 16, 14, 15], [7, 8, 16, 17]]
     if mode == "delta":
-        assert source.stats["action"]["mean"][0] == pytest.approx(2.5 * stride)
-    with pytest.raises(ValueError, match="window/representation"):
-        HumanEEFActionSource(tmp_path, 5, stride=stride, action_mode=mode, stats_dir=tmp_path / "norm")
+        assert stats["action"]["mean"][0] == pytest.approx(5 * stride)
+
+
+def test_selects_only_valid_embodiments_and_preserves_eef_slots(tmp_path, monkeypatch):
+    ds = retarget_dataset(tmp_path, monkeypatch, two_bodies=True)
+    assert ds.retarget_source.candidates(0) == [0, 1]
+    assert ds.retarget_source.candidates(1) == [0]
+    for choice, grippers in [(0, True), (1, False)]:
+        monkeypatch.setattr(torch, "randint", lambda *args: torch.tensor(choice))
+        mask = ds[0]["targets"]["action_valid_mask"]
+        assert mask[:, :14].all()
+        assert mask[:, 58:64].all() and mask[:, 65:71].all()
+        assert mask[:, 14:18].all().item() is grippers
 
 
 def test_default_unified_head_stats_and_masks(tmp_path, monkeypatch):
     fixture, _ = make_data(tmp_path, monkeypatch, future_frames=4)
     fixture.base.hf_dataset["index"] = list(range(40))
     write_retarget(tmp_path, head=True)
-    stats, _ = compute_human_eef_stats([tmp_path], chunk_size=4)
+    stats, _ = compute_embodiment_stats([tmp_path], chunk_size=4, action_space="unified72", active_head=True)
     head_stats = stats["egodex_synthetic_head_eef"]
     assert head_stats["action"]["count"] == 36 * 4 - 4 - 2
     write_embodiment_stats(tmp_path / "norm", stats)
@@ -99,7 +112,7 @@ def test_default_unified_head_stats_and_masks(tmp_path, monkeypatch):
     assert sample["state"].shape == (79,)
     mask = sample["targets"]["action_valid_mask"]
     assert mask[:, :14].all() and mask[:, 14].all() and mask[:, 16].all()
-    assert not mask[:, 17:72].any()
+    assert not mask[:, 18:58].any() and mask[:, 58:64].all()
     assert mask[:, 72:].all(-1).tolist() == [True, False, True, True]
     assert not sample["targets"]["action"][1, 72:].any()
     assert not dataset[2]["targets"]["action_valid_mask"][:, 72:].any()
@@ -147,9 +160,9 @@ def test_idle_filter_crops_both_stages_and_matching_stats(tmp_path, monkeypatch)
     assert tail["goal_timestamp"] == pytest.approx(90 / 30)
     torch.testing.assert_close(tail["frame_timestamps"], torch.full((4,), 90 / 30, dtype=torch.float64))
 
-    stats, _ = compute_human_eef_stats([tmp_path], chunk_size=32,
+    stats, _ = compute_embodiment_stats([tmp_path], chunk_size=32, action_space="unified72", active_head=True,
                                        idle_motion_threshold=0.05, idle_rotation_threshold=0.2)
-    body_stats = stats["egodex_synthetic_human_eef"]
+    body_stats = stats["egodex_synthetic_piper"]
     assert body_stats["observation.state"]["count"] == 33
     assert body_stats["action"]["count"] == 33 * 32
     write_embodiment_stats(tmp_path / "norm", stats)
@@ -158,7 +171,7 @@ def test_idle_filter_crops_both_stages_and_matching_stats(tmp_path, monkeypatch)
     assert (midtrain.annotation_rows[500:600] == -1).all()
     assert not midtrain[0]["history_valid"].any()
     with pytest.raises(ValueError, match="window/representation"):
-        HumanEEFActionSource(tmp_path, 32, idle_motion_threshold=0.05, stats_dir=tmp_path / "norm")
+        RetargetActionSource(tmp_path, 32, active_head=True, idle_motion_threshold=0.05, stats_dir=tmp_path / "norm")
 
 
 
@@ -287,6 +300,6 @@ def test_factory_retarget_skips_native_stats_override(tmp_path, monkeypatch):
     monkeypatch.setattr(factory, "_apply_dataset_stats_overrides",
                         lambda *a: pytest.fail("Native human skeleton statistics must not be used"))
     built, stats, robot = factory._build_single_dataset(config, tmp_path.name, None, 0)
-    assert robot == "egodex_v" and set(stats) == {"observation.state", "action"}
+    assert robot == "egodex_v" and set(stats) == {"egodex_synthetic_piper"}
     mask = built[0]["targets"]["action_valid_mask"]
-    assert mask.equal(built.action_codec.action_dims_valid[None].expand_as(mask))
+    assert mask.equal(built.retarget_codecs[0].action_dims_valid[None].expand_as(mask))

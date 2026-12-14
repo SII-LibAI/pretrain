@@ -23,7 +23,6 @@ else
         RGB_VIEW_MODE="${RGB_VIEW_MODE:-multi_view_condition}"
         USE_SUBTASK="${USE_SUBTASK:-false}"
         FRAME_STRIDE="${FRAME_STRIDE:-4}"
-        NUM_HISTORY_FRAME="${NUM_HISTORY_FRAME:-0}"
         if [[ "$RGB_VIEW_MODE" == single_view ]]; then
             RGB_HEIGHT="${RGB_HEIGHT:-256}"
         fi
@@ -32,7 +31,7 @@ else
         fi
     fi
     RETARGET_STATS_DIR="${RETARGET_STATS_DIR:-/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/stats/midtrain_delta_h32_s3_r1_active}"
-    DATA_ROOT="${DATA_ROOT:-/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/data/pre-train}"
+    DATA_ROOT="${DATA_ROOT:-/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/data/pre-train/egosuite_v3/egopro}"
     DATASET_REPO_ID="${DATASET_REPO_ID:-}"
     if [[ -z "$DATASET_REPO_ID" ]]; then
         DATASET_REPO_ID="$(bash util_scripts/discover_wsa1_5_datasets.sh "$DATA_ROOT")"
@@ -56,10 +55,9 @@ with open(sys.argv[1], "w", encoding="utf-8") as output:
         --policy.tokenizer_path="${TOKENIZER_PATH:-$WAN_MODEL_PATH/google/umt5-xxl}"
         --policy.omega_checkpoint_path="${OMEGA_CHECKPOINT_PATH:-/inspire/hdd/global_user/zhangjianing-253108140206/dataset/model/vggt_omega_1b_256_text.pt}"
         --policy.rgb_finetune_mode="${RGB_FINETUNE_MODE:-full}"
-        --policy.action_hidden_dim="${ACTION_HIDDEN_DIM:-1024}" --policy.action_ffn_dim="${ACTION_FFN_DIM:-4096}"
         --policy.action_chunk_size="${ACTION_CHUNK_SIZE:-32}" --policy.action_frame_stride="${ACTION_FRAME_STRIDE:-1}"
-        --policy.action_sampler_steps="${ACTION_SAMPLER_STEPS:-10}"
-        --policy.num_history_frame="${NUM_HISTORY_FRAME:-4}" --policy.history_frame_stride="${HISTORY_FRAME_STRIDE:-4}"
+        --policy.action_sampler_steps="${ACTION_SAMPLER_STEPS:-12}"
+        --policy.num_history_frame="${NUM_HISTORY_FRAME:-0}" --policy.history_frame_stride="${HISTORY_FRAME_STRIDE:-1}"
         --policy.sparse_frame_encoding="${SPARSE_FRAME_ENCODING:-joint}"
         --policy.action_mode="${ACTION_MODE:-delta}"
         --policy.rgb_view_mode="${RGB_VIEW_MODE:-multi_view_predict}"
@@ -80,10 +78,9 @@ with open(sys.argv[1], "w", encoding="utf-8") as output:
         --policy.gradient_accumulation_steps="${GRAD_ACCUM_STEPS:-1}"
         --dataset.type=wsa1_5 --dataset.root="$DATA_ROOT" --yaml_path="$DATASET_CONFIG_PATH"
         --dataset.use_external_stats=true
-        --dataset.motion_key="${MOTION_KEY:-observation.motion}"
         --dataset.retarget_stats_dir="$RETARGET_STATS_DIR"
         --dataset.annotation_row_group_cache_size="${ANNOTATION_ROW_GROUP_CACHE_SIZE:-3}"
-        --dataset.future_frames="${FUTURE_FRAMES:-8}" --dataset.frame_stride="${FRAME_STRIDE:-6}"
+        --dataset.future_frames="${FUTURE_FRAMES:-8}" --dataset.frame_stride="${FRAME_STRIDE:-4}"
         --dataset.rgb_height="${RGB_HEIGHT:-384}" --dataset.rgb_width="${RGB_WIDTH:-320}"
         --dataset.motion_height="${MOTION_HEIGHT:-192}" --dataset.motion_width="${MOTION_WIDTH:-160}"
         --dataset.use_subtask="${USE_SUBTASK:-true}"
@@ -91,7 +88,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as output:
         --dataset.dist_loading="${DIST_LOADING:-true}"
         --dataset.idle_motion_threshold="${IDLE_MOTION_THRESHOLD:-0.03}"
         --dataset.idle_rotation_threshold="${IDLE_ROTATION_THRESHOLD:-0.1}"
-        --output_dir="${OUTPUT_DIR:-outputs/wsa1_5_midtrain/$(date +%Y_%m_%d_%H_%M_%S)}"
+        --output_dir="${OUTPUT_DIR:-outputs/wsa1_5_midtrain_from-humanwam/$(date +%Y_%m_%d_%H_%M_%S)}"
         --steps="${STEPS:-190000}" --batch_size="${BATCH_SIZE:-64}" --num_workers="${NUM_WORKERS:-10}"
         --log_freq="${LOG_FREQ:-50}" --save_freq="${SAVE_FREQ:-10000}" --eval_freq="${EVAL_FREQ:-1000}"
         --wandb.enable="${WANDB_ENABLE:-true}" --wandb.mode="${WANDB_MODE:-offline}"

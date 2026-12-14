@@ -19,7 +19,7 @@
 3. O 的 token 只由图像构成。主视角的当前和未来帧一起经过冻结的因果 Wan VAE，O 复用首个干净 latent。中训练把双腕当前帧横拼后过 VAE。RoboTwin 后训练沿 batch 维合批独立编码两路腕图，再横拼 latent。两者都把腕部 latent 拼到主视角观察 latent 下方。主视角 9 帧经 VAE 变成 3 个 latent 时刻，空间网格为 `16×22`、通道数为 48。Wan 的 `1×2×2` patch 为 O 生成主视角 88 个与双腕合计 44 个槽位。R 只处理两个未来头部 latent 时刻，共 176 个槽位。头部与腕部使用虚拟全局空间 RoPE，腕部 observation 的时间位置和 timestep 为 0。
 4. M 读取同一组未来时刻的主视角 motion 图。时间开头使用一个固定占位 latent 来保持因果 VAE 的 `4n+1` 对齐。占位不作为 motion token，也不参与 loss。默认 motion 分辨率为高 192×宽 160，两个未来 latent 时刻各有 `6×5` 个 patch，共 60 个 motion token。没有腕部 motion 输入、标签或生成头。多视角模式下 M 仍按 WSA1.5 的 MoT 规则读取共享的 O，`video_enhance` 下也读取 G，因此它可以获得腕部 RGB 带来的上下文。
 5. 文本使用 OpenHuman-WAM 的 task 模板，UMT5 默认上限为 128 token。原始 task 优先从 sidecar 读取，缺失时用 LeRobot 元数据。启用 `USE_SUBTASK` 可追加 Subtask、Hand、Scene。O 和 R 的 cross-attention 读取文本，M 和 A 继续使用文本和投影后的当前 state，G 从 MoT 读取相关表示。
-6. 动作读取与归一化沿用 WSA1.5，统一到 79 个坐标槽位。原生动作按 schema 选列和重排。合成人体数据使用 `human_eef` 的双臂 EEF 和夹爪，有可用的 head EEF 标注和统计时额外监督最后 7 维。模型内部四元数为 `xyzw`。`delta` 以当前 state 为锚计算相对位移与相对四元数。未提供或无效的动作坐标使用掩码。
+6. 动作读取统一到 79 个坐标槽位。原生动作按 schema 选列和重排。合成数据从有效本体中随机选择一个，使用其动作字段与双腕 `human_eef` 位姿，由该本体的统计归一化。有有效的 `action.head_eef` 时监督末尾 7 维。合成数据的 `delta` 保持旧版定义，即 schema 指定坐标取相对量，追加的 EEF 四元数保持绝对值。原生 EEF 仍按 schema 转为 `xyzw` 并采用相对四元数。无效坐标由掩码处理。
 
 ## MoT 的可见性
 
