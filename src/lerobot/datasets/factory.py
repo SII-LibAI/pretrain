@@ -343,7 +343,9 @@ def _apply_dataset_stats_overrides(
         stats_root = HF_LEROBOT_HOME / "stats" / meta.robot_type
         if getattr(cfg.policy, "type", None) == "WSA_1_5":
             stats_root /= "unified72"
-        stat_path = stats_root / dataset.action_mode / "stats.json"
+            stat_path = stats_root / cfg.policy.action_mode / "stats.json"
+        else:
+            stat_path = stats_root / dataset.action_mode / "stats.json"
     if not stat_path.exists():
         raise FileNotFoundError(
             f"use_external_stats=True but no file found at {stat_path}."
@@ -393,8 +395,6 @@ def _build_single_dataset(
         base = LeRobotDataset(repo_id, root=root, episodes=cfg.dataset.episodes,
                              revision=cfg.dataset.revision, video_backend=cfg.dataset.video_backend)
         if cfg.policy.enable_action:
-            if cfg.dataset.action_mode != cfg.policy.action_mode:
-                raise ValueError("dataset.action_mode and policy.action_mode must match")
             if not (root / "meta/annotations/action.parquet").is_file():
                 _apply_dataset_stats_overrides(cfg, base)
         elif cfg.dataset.use_external_stats:
@@ -402,7 +402,8 @@ def _build_single_dataset(
         dataset = WSA1_5Dataset(base, cfg.dataset, include_3d_targets=cfg.policy.use_3d_supervision,
                                text_embedding_shape=None if cfg.policy.load_text_encoder else
                                (cfg.policy.max_text_length, cfg.policy.text_dim),
-                               action_config=cfg.policy if cfg.policy.enable_action else None)
+                               action_config=cfg.policy if cfg.policy.enable_action else None,
+                               rgb_view_mode=cfg.policy.rgb_view_mode)
         return dataset, dataset.checkpoint_stats, base.meta.robot_type
 
     use_synthetic_embodiments = isinstance(cfg.dataset, SyntheticEmbodimentDatasetConfig)

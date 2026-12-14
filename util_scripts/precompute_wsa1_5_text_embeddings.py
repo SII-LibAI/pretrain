@@ -1,6 +1,5 @@
 """在 GPU 服务器为每个 LeRobot 数据集预计算唯一一种 WSA1.5 文本缓存。"""
 import argparse
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -17,7 +16,6 @@ torchrun --standalone --nnodes=1 --nproc_per_node=8 \
   --data-root "$DATA_ROOT" \
   --text-encoder-path "$WAN_MODEL_PATH/models_t5_umt5-xxl-enc-bf16.pth" \
   --tokenizer-path "$WAN_MODEL_PATH/google/umt5-xxl" \
-  --enable-action \
   --batch-size 128
 
 check
@@ -79,28 +77,10 @@ from lerobot.policies.wsa1_5.dataset_wsa1_5 import (
 from lerobot.policies.wsa1_5.text_embeddings import PROMPT_VERSION, TextEmbeddingCache, encode_text, text_embedding_path
 
 
-def dataset_prompts(root, sidecar_file="meta/sidecar.json", *, enable_action=False, action_mode="delta", use_subtask=False):
-    if type(enable_action) is not bool:
-        raise TypeError("enable_action must be boolean")
+def dataset_prompts(root, sidecar_file="meta/sidecar.json", *, use_subtask=False):
     root = Path(root)
     path = root / sidecar_file
     annotations = load_sidecar_annotations(path)
-    render = condition_text
-    if enable_action:
-        if action_mode not in {"abs", "delta"}:
-            raise ValueError("Action text precomputation requires action_mode abs or delta")
-        from lerobot.dataset_schemas import get_schema
-        from lerobot.policies.wsa1_5.dataset_wsa1_5 import action_prompt, control_mode
-        info = json.loads((root / "meta/info.json").read_text(encoding="utf-8"))
-        if (root / "meta/annotations/action.parquet").is_file():
-            mode = "endpose_effector"
-        else:
-            schema = get_schema(info["robot_type"])
-            if schema.unified_action_mode is not None:
-                schema = schema.for_action_space("unified72")
-            mode = control_mode(schema)
-        def render(row, subtask=None):
-            return action_prompt(row["task_instruction"], mode, action_mode, annotation=row, subtask=subtask)
     episodes = load_episodes(root)
     columns = ["episode_index"]
     if "tasks" in episodes.column_names:
@@ -109,7 +89,7 @@ def dataset_prompts(root, sidecar_file="meta/sidecar.json", *, enable_action=Fal
     prompts = set()
     for metadata in episodes.select_columns(columns).with_format(None):
         row = annotations.get(int(metadata["episode_index"]), {})
-        prompts.update(render({"task_instruction": task}) for task in episode_task_texts(row, metadata))
+        prompts.update(condition_text({"task_instruction": task}) for task in episode_task_texts(row, metadata))
         if not use_subtask:
             continue
         subtasks = row.get("subtasks")
@@ -117,7 +97,7 @@ def dataset_prompts(root, sidecar_file="meta/sidecar.json", *, enable_action=Fal
             raise ValueError(f"subtasks must be a list or null: {path}")
         for subtask in subtasks or []:
             if isinstance(subtask, dict) and all(subtask.get(key) is not None for key in subtask_fields):
-                prompts.add(render(resolve_subtask_annotation(row, metadata), subtask))
+                prompts.add(condition_text(resolve_subtask_annotation(row, metadata), subtask))
     return sorted(prompts)
 
 
@@ -133,16 +113,15 @@ def pending_prompts(directory, prompts, max_length, text_dim):
 
 
 @torch.no_grad()
-def precompute_dataset(root, encoder, tokenizer, device, *, max_length=512, text_dim=4096,
+def precompute_dataset(root, encoder, tokenizer, device, *, max_length=128, text_dim=4096,
                        sidecar_file="meta/sidecar.json", embedding_dir="meta/wsa1_5_text_embeddings", batch_size=8,
-                       enable_action=False, action_mode="delta", use_subtask=False, prompts=None):
+                       use_subtask=False, prompts=None):
     if type(batch_size) is not int or batch_size <= 0:
         raise ValueError("Text encoding batch_size must be a positive integer")
     directory = Path(root) / embedding_dir
     directory.mkdir(parents=True, exist_ok=True)
     if prompts is None:
-        prompts = dataset_prompts(root, sidecar_file, enable_action=enable_action,
-                                  action_mode=action_mode, use_subtask=use_subtask)
+        prompts = dataset_prompts(root, sidecar_file, use_subtask=use_subtask)
     total = len(prompts)
     prompts = pending_prompts(directory, prompts, max_length, text_dim)
     for offset in range(0, len(prompts), batch_size):
@@ -175,14 +154,10 @@ def main():
     parser.add_argument("--text-encoder-path", type=Path, required=True)
     parser.add_argument("--tokenizer-path", type=Path, required=True)
     parser.add_argument("--device", default="cuda", help="单卡可指定 cuda:0；torchrun 多卡使用 cuda 自动绑定 LOCAL_RANK")
-    parser.add_argument("--max-text-length", type=int, default=512)
+    parser.add_argument("--max-text-length", type=int, default=128)
     parser.add_argument("--batch-size", type=int, default=8, help="每批编码的文本数量")
     parser.add_argument("--sidecar-file", default="meta/sidecar.json")
     parser.add_argument("--embedding-dir", default="meta/wsa1_5_text_embeddings")
-    parser.add_argument("--enable-action", action=argparse.BooleanOptionalAction, default=False,
-                        help="Build Action training prompts when enabled; match policy.enable_action")
-    parser.add_argument("--action-mode", choices=["abs", "delta"], default="delta",
-                        help="Absolute/delta representation when Action is enabled; match policy.action_mode")
     parser.add_argument("--use-subtask", action=argparse.BooleanOptionalAction, default=False,
                         help="Include actual Subtask/Hand/Scene text in Stage-1 or Action prompts; match dataset.use_subtask")
     args = parser.parse_args()
@@ -216,8 +191,7 @@ def main():
     roots = sorted({(args.data_root / repo).resolve() for repo in repos})
     work, offset, skipped = [], 0, 0
     for root in roots:
-        prompts = dataset_prompts(root, args.sidecar_file, enable_action=args.enable_action,
-                                  action_mode=args.action_mode, use_subtask=args.use_subtask)
+        prompts = dataset_prompts(root, args.sidecar_file, use_subtask=args.use_subtask)
         assigned = [text for index, text in enumerate(prompts, start=offset) if index % world_size == rank]
         offset += len(prompts)
         pending = pending_prompts(root / args.embedding_dir, assigned, args.max_text_length, 4096)
@@ -227,7 +201,7 @@ def main():
     print(f"[WSA text rank {rank}/{world_size}] pending={sum(len(texts) for _, texts in work)} "
           f"skipped={skipped} global_total={offset} "
           f"across {len(work)} datasets; device={args.device} "
-          f"enable_action={args.enable_action} use_subtask={args.use_subtask}", flush=True)
+          f"use_subtask={args.use_subtask}", flush=True)
     if not work:
         return
     for path in [args.text_encoder_path, args.tokenizer_path]:
@@ -249,7 +223,6 @@ def main():
         precompute_dataset(root, encoder, tokenizer, args.device,
                            max_length=args.max_text_length, sidecar_file=args.sidecar_file,
                            embedding_dir=args.embedding_dir, batch_size=args.batch_size,
-                           enable_action=args.enable_action, action_mode=args.action_mode,
                            use_subtask=args.use_subtask, prompts=prompts)
     print(f"[WSA text rank {rank}/{world_size}] done", flush=True)
 

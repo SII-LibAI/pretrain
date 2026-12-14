@@ -87,6 +87,17 @@ def test_episode_without_subtasks_uses_sidecar_task_in_training_and_precompute(t
     assert rebuilt[0]["targets"]["goal_view_valid"].all()
 
 
+def test_openhuman_prompt_is_identical_in_dataset_and_cache(tmp_path, monkeypatch):
+    template, _ = make_data(tmp_path, monkeypatch)
+    expected = "A video recorded from a robot's point of view executing the following instruction: knit"
+    prompts = dataset_prompts(tmp_path, use_subtask=True)
+    assert expected in prompts
+    assert precompute_dataset(tmp_path, TinyEncoder(), tokenize, "cpu", max_length=4, text_dim=8, use_subtask=True) == 3
+    dataset = WSA1_5Dataset(template.base, template.config, text_embedding_shape=(4, 8))
+    assert dataset[0]["condition_text"].startswith(expected + "\nSubtask: loop")
+    assert dataset[10]["condition_text"].startswith(expected + "\nSubtask: pull")
+
+
 @pytest.mark.parametrize("enable_action", [False, True])
 @pytest.mark.parametrize("use_subtask", [False, True])
 @pytest.mark.parametrize("task_field", ["missing", None, "", "   "])
@@ -101,17 +112,18 @@ def test_subtask_task_fallback_matches_training_and_precomputed_cache(
     else:
         rows[0]["task_instruction"] = task_field
     path.write_text(json.dumps(rows), encoding="utf-8")
-    prompts = dataset_prompts(tmp_path, enable_action=enable_action, use_subtask=use_subtask)
-    assert all("\nTask: knit" in text for text in prompts)
+    task_prompt = condition_text({"task_instruction": "knit"})
+    prompts = dataset_prompts(tmp_path, use_subtask=use_subtask)
+    assert all(text.startswith(task_prompt) for text in prompts)
     precompute_dataset(tmp_path, TinyEncoder(), tokenize, "cpu", max_length=4, text_dim=8,
-                       enable_action=enable_action, use_subtask=use_subtask)
+                       use_subtask=use_subtask)
     cached = WSA1_5Dataset(dataset.base, dataset.config,
                            action_config=dataset.action_config if enable_action else None,
                            text_embedding_shape=(4, 8))
     assert {segment.text for segment in cached.segments} <= set(prompts)
     for index in [0, 12]:
         sample = cached[index]
-        assert "\nTask: knit" in sample["condition_text"] and sample["text_valid"].any()
+        assert sample["condition_text"].startswith(task_prompt) and sample["text_valid"].any()
         assert ("Subtask:" in sample["condition_text"]) == use_subtask
         if use_subtask:
             assert sample["metadata_valid"]
@@ -134,7 +146,7 @@ def test_fully_annotated_subtasks_require_a_resolvable_original_task(tmp_path, m
         WSA1_5Dataset(dataset.base, dataset.config,
                       action_config=dataset.action_config if enable_action else None)
     with pytest.raises(ValueError, match="original task"):
-        dataset_prompts(tmp_path, enable_action=enable_action, use_subtask=True)
+        dataset_prompts(tmp_path, use_subtask=True)
 
 
 def test_multiple_original_tasks_follow_actual_frame_task_indices(tmp_path, monkeypatch):
@@ -231,23 +243,18 @@ def test_sidecar_schema_errors_are_not_silenced(tmp_path):
             dataset_prompts(tmp_path, use_subtask=True)
 
 
-@pytest.mark.parametrize("enable_action,action_mode", [(False, "abs"), (False, "delta"),
-                                                     (True, "abs"), (True, "delta")])
-def test_subtask_switch_builds_distinct_caches_matching_training(tmp_path, monkeypatch, enable_action, action_mode):
-    dataset, _ = make_action_data(tmp_path, monkeypatch, mode=action_mode, use_subtask=True)
+@pytest.mark.parametrize("enable_action", [False, True])
+def test_subtask_switch_builds_distinct_caches_matching_training(tmp_path, monkeypatch, enable_action):
+    dataset, _ = make_action_data(tmp_path, monkeypatch, use_subtask=True)
     action_config = dataset.action_config if enable_action else None
     directory = tmp_path / "meta/wsa1_5_text_embeddings"
     task_snapshot = None
     for use_subtask, computed in [(False, 1), (True, 2), (False, 0)]:
         config = replace(dataset.config, use_subtask=use_subtask)
-        prompts = dataset_prompts(tmp_path, enable_action=enable_action,
-                                  action_mode=action_mode, use_subtask=use_subtask)
+        prompts = dataset_prompts(tmp_path, use_subtask=use_subtask)
         assert len(prompts) == (3 if use_subtask else 1)
         assert sum("Subtask:" in text for text in prompts) == (2 if use_subtask else 0)
-        assert all(("Control Mode:" in text) == enable_action for text in prompts)
-        assert all((f"Action Mode: {action_mode}" in text) == enable_action for text in prompts)
         assert precompute_dataset(tmp_path, TinyEncoder(), tokenize, "cpu", max_length=4, text_dim=8,
-                                  enable_action=enable_action, action_mode=action_mode,
                                   use_subtask=use_subtask) == computed
         cached = WSA1_5Dataset(dataset.base, config, action_config=action_config, text_embedding_shape=(4, 8))
         assert {segment.text for segment in cached.segments} <= set(prompts)
@@ -268,16 +275,14 @@ def test_subtask_switch_builds_distinct_caches_matching_training(tmp_path, monke
     assert len(list(directory.glob("*.safetensors"))) == 3
 
 
-def test_enable_action_selects_training_stage_for_unlabeled_data(tmp_path, monkeypatch):
+def test_world_and_action_stages_share_one_cache_for_unlabeled_data(tmp_path, monkeypatch):
     dataset, _ = make_action_data(tmp_path, monkeypatch, use_subtask=True)
     codec = dataset.action_codec
     for key in codec.state_keys + codec.action_keys:
         del dataset.base.meta.features[key]
-    for enable_action, computed in [(False, 3), (True, 3), (False, 0)]:
-        prompts = dataset_prompts(tmp_path, enable_action=enable_action, use_subtask=True)
-        assert all(("Action Mode: delta" in text) == enable_action for text in prompts)
-        assert precompute_dataset(tmp_path, TinyEncoder(), tokenize, "cpu", max_length=4, text_dim=8,
-                                  enable_action=enable_action, use_subtask=True) == computed
+    prompts = dataset_prompts(tmp_path, use_subtask=True)
+    assert precompute_dataset(tmp_path, TinyEncoder(), tokenize, "cpu", max_length=4, text_dim=8, use_subtask=True) == 3
+    for enable_action in [False, True]:
         cached = WSA1_5Dataset(dataset.base, dataset.config,
                                action_config=dataset.action_config if enable_action else None,
                                text_embedding_shape=(4, 8))
@@ -285,19 +290,11 @@ def test_enable_action_selects_training_stage_for_unlabeled_data(tmp_path, monke
         assert cached[0]["text_valid"].any()
         if enable_action:
             assert not cached[0]["targets"]["action_valid_mask"].any()
-    assert len(list((tmp_path / "meta/wsa1_5_text_embeddings").glob("*.safetensors"))) == 6
-
-
-def test_precompute_stage_options_reject_invalid_values(tmp_path):
-    with pytest.raises(TypeError, match="enable_action must be boolean"):
-        dataset_prompts(tmp_path, enable_action="False")
-    with pytest.raises(ValueError, match="action_mode abs or delta"):
-        dataset_prompts(tmp_path, enable_action=True, action_mode=None)
+    assert len(list((tmp_path / "meta/wsa1_5_text_embeddings").glob("*.safetensors"))) == 3
 
 
 @pytest.mark.parametrize("subtask_flag", [None, "--use-subtask", "--no-use-subtask"])
-@pytest.mark.parametrize("action_flag", [None, "--enable-action", "--no-enable-action"])
-def test_precompute_main_uses_the_shared_find_script(tmp_path, monkeypatch, bash, subtask_flag, action_flag):
+def test_precompute_main_uses_the_shared_find_script(tmp_path, monkeypatch, bash, subtask_flag):
     root = tmp_path / "dataset collection"
     add_dataset(root)
     add_dataset(root / "a/b/c")
@@ -324,16 +321,13 @@ def test_precompute_main_uses_the_shared_find_script(tmp_path, monkeypatch, bash
     roots = []
     def record(path, *args, **kwargs):
         assert kwargs["use_subtask"] == (subtask_flag == "--use-subtask")
-        assert kwargs["enable_action"] == (action_flag == "--enable-action")
-        assert kwargs["action_mode"] == "delta"
-        assert all(("Action Mode: delta" in text) == kwargs["enable_action"] for text in kwargs["prompts"])
+        assert kwargs["prompts"] == [condition_text({"task_instruction": "knit"})]
         roots.append(path.resolve())
 
     monkeypatch.setattr(precompute_script, "precompute_dataset", record)
     monkeypatch.setattr(sys, "argv", ["precompute", "--data-root", str(root),
                                      "--text-encoder-path", str(encoder_path),
                                      "--tokenizer-path", str(tokenizer_path), "--device", "cpu",
-                                     *([action_flag] if action_flag else []),
                                      *([subtask_flag] if subtask_flag else [])])
     precompute_script.main()
     assert set(roots) == {root.resolve(), (root / "a/b/c").resolve()}

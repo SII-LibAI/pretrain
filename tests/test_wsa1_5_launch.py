@@ -101,12 +101,14 @@ def test_robotwin_launcher_selects_action_or_video_adaptation(tmp_path, bash, en
            "USE_SUBTASK": "false", "LOAD_TEXT_ENCODER": "false",
            "OUTPUT_DIR": (tmp_path / "output").as_posix(),
            "PET_NNODES": "1", "PET_NPROC_PER_NODE": "1", "PET_NODE_RANK": "0"}
-    for key in ("RESUME_CONFIG", "ENABLE_ACTION"):
+    for key in ("RESUME_CONFIG", "ENABLE_ACTION", "USE_EXTERNAL_STATS", "PACKED_WRIST_ENCODE_SEPARATELY"):
         env.pop(key, None)
     if enable_action is None:
         env.pop("INIT_CHECKPOINT_PATH")
     if enable_action is not None:
         env["ENABLE_ACTION"] = enable_action
+    if enable_action == "true":
+        env["PACKED_WRIST_ENCODE_SEPARATELY"] = "false"
     script = "launch/wsa_1_5_posttrain_robotwin_clean.sh"
     extra_args = ["--policy.attention_mask=video_enhance"] if enable_action == "true" else []
     result = subprocess.run([bash, script, *extra_args], cwd=PROJECT, env=env, capture_output=True,
@@ -116,6 +118,10 @@ def test_robotwin_launcher_selects_action_or_video_adaptation(tmp_path, bash, en
     config = draccus.parse(TrainPipelineConfig, args=["--policy.device=cpu", *arguments])
     expected_action = enable_action != "false"
     assert config.policy.enable_action == expected_action
+    assert config.policy.rgb_view_mode == "multi_view_condition"
+    assert config.policy.packed_wrist_encode_separately == (enable_action != "true")
+    assert config.policy.num_history_frame == 0
+    assert config.policy.rgb_width == config.dataset.rgb_width == 352
     assert config.policy.attention_mask == ("video_enhance" if extra_args else "causual")
     assert config.dataset.use_external_stats == expected_action
     assert not config.dataset.use_subtask
@@ -133,11 +139,18 @@ def test_robotwin_launcher_selects_action_or_video_adaptation(tmp_path, bash, en
     assert "--resume=true" in command and not any(arg.startswith("--policy.") for arg in command)
 
 
-def test_midtrain_launcher_online_human_eef_settings_and_resume(tmp_path, bash):
+@pytest.mark.parametrize("video_checkpoint, view_override, view_mode, rgb_size", [
+    (None, None, "multi_view_predict", (384, 320)),
+    ("/tmp/midtrained/step_010000.pt", None, "multi_view_condition", (384, 352)),
+    ("/tmp/pretrained/step_040000.pt", "single_view", "single_view", (256, 352)),
+])
+def test_midtrain_launcher_online_human_eef_settings_and_resume(
+    tmp_path, bash, video_checkpoint, view_override, view_mode, rgb_size,
+):
     env = {**os.environ, "WSA_DRY_RUN": "1", "CONDA_PREFIX": "/tmp/wsa15-conda",
            "INIT_CHECKPOINT_PATH": "/tmp/stage1", "RETARGET_STATS_DIR": "/tmp/stats",
            "DATASET_REPO_ID": "/tmp/native /tmp/human /tmp/umi",
-           "ACTION_MODE": "abs", "ACTION_CHUNK_SIZE": "16", "ACTION_FRAME_STRIDE": "2",
+           "ACTION_MODE": "delta", "ACTION_CHUNK_SIZE": "16", "ACTION_FRAME_STRIDE": "2",
            "SCHEDULER_WARMUP_STEPS": "2000", "SCHEDULER_DECAY_STEPS": "200000",
            "SCHEDULER_DECAY_LR_RATIO": "0.1", "ACTION_SCHEDULER_WARMUP_STEPS": "0",
            "ACTION_SCHEDULER_DECAY_STEPS": "100000", "ACTION_SCHEDULER_DECAY_LR_RATIO": "0.01",
@@ -145,6 +158,15 @@ def test_midtrain_launcher_online_human_eef_settings_and_resume(tmp_path, bash):
            "TMPDIR": tmp_path.as_posix(),
            "PET_NNODES": "1", "PET_NPROC_PER_NODE": "1", "PET_NODE_RANK": "0"}
     env.pop("RESUME_CONFIG", None)
+    for key in ("INIT_VIDEO_CHECKPOINT", "ACTION_INIT_CHECKPOINT_PATH", "RGB_VIEW_MODE",
+                "RGB_HEIGHT", "RGB_WIDTH", "NUM_HISTORY_FRAME", "FRAME_STRIDE", "USE_SUBTASK",
+                "PACKED_WRIST_ENCODE_SEPARATELY"):
+        env.pop(key, None)
+    if video_checkpoint:
+        env.update(INIT_CHECKPOINT_PATH="null", INIT_VIDEO_CHECKPOINT=video_checkpoint,
+                   ACTION_INIT_CHECKPOINT_PATH="/tmp/trained-action")
+    if view_override:
+        env["RGB_VIEW_MODE"] = view_override
     def run():
         result = subprocess.run([bash, "launch/wsa_1_5_midtrain.sh"], cwd=PROJECT, env=env,
                                 capture_output=True, text=True, encoding="utf-8", check=True)
@@ -154,7 +176,23 @@ def test_midtrain_launcher_online_human_eef_settings_and_resume(tmp_path, bash):
     assert config.policy.enable_action
     assert config.policy.max_action_dim == config.policy.max_state_dim == 79
     assert config.policy.load_text_encoder and config.dataset.retarget_stats_dir == "/tmp/stats"
-    assert config.policy.action_mode == config.dataset.action_mode == "abs"
+    assert config.policy.action_mode == "delta"
+    assert not any(arg.startswith("--dataset.action_mode") for arg in arguments)
+    assert config.policy.openhuman_video_checkpoint == video_checkpoint
+    assert config.policy.rgb_view_mode == view_mode
+    assert not config.policy.packed_wrist_encode_separately
+    assert config.policy.max_text_length == 128
+    assert config.dataset.use_subtask == (video_checkpoint is None)
+    assert (config.policy.rgb_height, config.policy.rgb_width) == rgb_size
+    assert (config.dataset.rgb_height, config.dataset.rgb_width) == rgb_size
+    if video_checkpoint:
+        assert config.policy.action_init_checkpoint_path == "/tmp/trained-action"
+        assert config.dataset.frame_stride == 4 and config.policy.num_history_frame == 0
+        env.pop("INIT_VIDEO_CHECKPOINT")
+        env.pop("ACTION_INIT_CHECKPOINT_PATH")
+        defaults = draccus.parse(TrainPipelineConfig, args=["--policy.device=cpu", *run()])
+        assert defaults.policy.openhuman_video_checkpoint.endswith("/human-wam/pretrained/step_040000.pt")
+        assert defaults.policy.action_init_checkpoint_path.endswith("/2026_11_30_08_55_33/checkpoints/030000/pretrained_model")
     assert config.policy.action_chunk_size == 16 and config.policy.action_frame_stride == 2
     assert config.policy.future_frames == config.dataset.future_frames
     schedules = config.policy.get_scheduler_preset().group_schedules

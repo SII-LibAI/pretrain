@@ -79,10 +79,10 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nnodes=1 --nproc_per_node=4
   util_scripts/precompute_wsa1_5_text_embeddings.py \
   --data-root "$DATA_ROOT" \
   --text-encoder-path "$TEXT_ENCODER_PATH" --tokenizer-path "$TOKENIZER_PATH" \
-  --no-enable-action --use-subtask --batch-size 8
+  --use-subtask --batch-size 8
 ```
 
-中训练将 `--data-root` 改为中训练合集，并用 `--enable-action --action-mode delta --use-subtask`。RoboTwin Clean 微调用 `--enable-action --action-mode delta --no-use-subtask`，目录指向 Clean 数据合集。若训练禁用子任务或使用 `abs`，按同一配置预计算。单卡可用 `python util_scripts/precompute_wsa1_5_text_embeddings.py` 加同一组脚本参数。自定义训练的 `max_text_length` 时同步设置 `--max-text-length`。
+各阶段使用同一个 OpenHuman-WAM 文本模板。`--data-root` 指向本阶段训练集，训练开启子任务时加 `--use-subtask`，默认只用任务文本。单卡可直接运行同一 Python 脚本。若训练修改了默认的 128 token 上限，预计算同步设置 `--max-text-length`。
 
 ## 5. 启动训练
 
@@ -152,7 +152,7 @@ LOAD_TEXT_ENCODER=false USE_SUBTASK=false FUTURE_FRAMES=8 FRAME_STRIDE=4 \
 bash launch/wsa_1_5_posttrain_robotwin_clean.sh
 ```
 
-`ENABLE_ACTION=false` 可复用这个 launcher 做 RoboTwin 视频适配。若使用离线文本，为该实验预计算 `--no-enable-action --no-use-subtask` 对应的提示词。
+`ENABLE_ACTION=false` 可用于 RoboTwin 视频适配。视频适配和动作训练可共用相同的文本缓存，前提是子任务设置和 token 上限一致。RoboTwin 后训练默认逐腕编码，可用 `PACKED_WRIST_ENCODE_SEPARATELY=false` 切换为双腕横拼编码。
 
 统计脚本按 schema 选取原始列。已有 EEF 统计必须使用同样的四元数约定和 `abs` / `delta` 动作表示，并与训练的动作窗口和步幅一致。旧版按原始 `wxyz` 计算的统计需要重新生成。
 

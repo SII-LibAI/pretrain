@@ -17,7 +17,7 @@ from safetensors.torch import save_file
 
 from evaluation.RoboTwin.wsa1_5 import inference
 from evaluation.RoboTwin.wsa1_5.policy import WSA1_5Agent, build_observation, load_codec, prepare_action
-from lerobot.policies.wsa1_5.dataset_wsa1_5 import action_prompt, compose_rgb_views
+from lerobot.policies.wsa1_5.dataset_wsa1_5 import compose_rgb_views, condition_text
 from lerobot.policies.wsa1_5.text_embeddings import PROMPT_VERSION, text_embedding_path
 from test_wsa1_5_action import action_config, action_policy
 
@@ -51,7 +51,7 @@ def observation(position=2, head=255):
 
 def save_text(directory, cfg, text="move"):
     directory.mkdir(exist_ok=True)
-    prompt = action_prompt(text, "joint", cfg.action_mode)
+    prompt = condition_text({"task_instruction": text})
     save_file({"context": torch.ones(2, cfg.text_dim, dtype=torch.bfloat16),
                "valid": torch.ones(2, dtype=torch.bool)}, text_embedding_path(directory, prompt),
               metadata={"prompt_version": PROMPT_VERSION, "text": prompt,
@@ -118,8 +118,7 @@ def test_replans_use_planning_state_history_and_reset(tmp_path, mode):
     assert policy.calls[1][0]["history_valid"][:, -1].all()
     assert policy.calls[1][0]["history_rgb"][0, -1, 0, 0, 0] == 1
     assert policy.calls[1][0]["state"].shape == (1, 79)
-    assert "Control Mode: joint" in policy.calls[0][0]["condition_text"][0]
-    assert policy.calls[0][0]["condition_text"][0].endswith(f"Action Mode: {mode}")
+    assert policy.calls[0][0]["condition_text"][0] == condition_text({"task_instruction": "move"})
     with pytest.raises(ValueError, match="reset"):
         agent.step(observation(), "changed task")
     agent.reset(90)

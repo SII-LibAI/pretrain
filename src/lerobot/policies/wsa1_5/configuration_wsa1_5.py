@@ -16,6 +16,8 @@ from .utils.temporal import TemporalLayout
 @dataclass
 class WSA1_5Config(PreTrainedConfig):
     wan_model_path: str = ""
+    openhuman_video_checkpoint: str | None = None
+    action_init_checkpoint_path: str | None = None
     vae_path: str = ""
     text_encoder_path: str = ""
     tokenizer_path: str = ""
@@ -35,9 +37,11 @@ class WSA1_5Config(PreTrainedConfig):
     latent_channels: int = 48
     text_dim: int = 4096
     freq_dim: int = 256
-    max_text_length: int = 512
+    max_text_length: int = 128
     rgb_height: int = 384
     rgb_width: int = 320
+    rgb_view_mode: str = "multi_view_predict"
+    packed_wrist_encode_separately: bool = False
     motion_height: int = 192
     motion_width: int = 160
     future_frames: int = 8
@@ -103,6 +107,16 @@ class WSA1_5Config(PreTrainedConfig):
     def __post_init__(self):
         super().__post_init__()
         attention_visibility(self.attention_mask)
+        if self.rgb_view_mode not in {"single_view", "multi_view_condition", "multi_view_predict"}:
+            raise ValueError("rgb_view_mode must be single_view, multi_view_condition or multi_view_predict")
+        if self.rgb_view_mode != "single_view" and self.rgb_height % 3:
+            raise ValueError("Multi-view RGB height must be divisible by 3 for the WSA canvas")
+        if self.rgb_view_mode == "multi_view_condition" and self.num_history_frame:
+            raise ValueError("multi_view_condition uses current observations and requires num_history_frame=0")
+        if self.init_checkpoint_path and (self.openhuman_video_checkpoint or self.action_init_checkpoint_path):
+            raise ValueError("Use separate video/Action initialization or init_checkpoint_path for a whole WSA policy")
+        if self.action_init_checkpoint_path and not self.enable_action:
+            raise ValueError("action_init_checkpoint_path requires enable_action=true")
         if type(self.enable_action) is not bool:
             raise TypeError("enable_action must be boolean")
         if self.sparse_frame_encoding not in {"joint", "independent"}:
@@ -270,7 +284,6 @@ class WSA1_5DatasetConfig(DatasetConfig):
     text_embedding_dir: str = "meta/wsa1_5_text_embeddings"
     use_imagenet_stats: bool = False  # Normalization is explicit in the adapter.
     use_external_stats: bool = False
-    motion_log_every: int = 1000000
     video_decode_threads: int = 1
     prefetch_factor: int = 2
     use_subtask: bool = False  # Use the current subtask as additional text conditioning.
@@ -311,8 +324,6 @@ class WSA1_5DatasetConfig(DatasetConfig):
                      "video_decode_threads", "prefetch_factor"]:
             if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be a positive integer")
-        if type(self.motion_log_every) is not int or self.motion_log_every < 0:
-            raise ValueError("motion_log_every must be a non-negative integer")
         if len(self.view_names) != 3 or len(set(self.view_names)) != 3:
             raise ValueError("view_names must specify three distinct ordered schema views")
         if self.view_names[0] != "observation.images.image0":
@@ -322,7 +333,5 @@ class WSA1_5DatasetConfig(DatasetConfig):
         present = [key for key in self.view_keys if key]
         if len(set(present)) != len(present):
             raise ValueError("A source RGB view cannot occupy two slots")
-        if self.rgb_height % 3 or self.rgb_width % 2:
-            raise ValueError("WSA layout requires height divisible by 3 and even width")
         if min(self.rgb_height, self.rgb_width, self.motion_height, self.motion_width) <= 0:
             raise ValueError("Image sizes must be positive")

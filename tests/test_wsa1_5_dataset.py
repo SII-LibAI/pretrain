@@ -61,7 +61,7 @@ def make_data(tmp_path, monkeypatch, annotations=True, *, frame_stride=1, includ
         seen.append((str(path), times))
         return torch.tensor(times)[:, None, None, None].expand(-1, 3, 16, 16) / 4
     monkeypatch.setattr("lerobot.policies.wsa1_5.dataset_wsa1_5.decode_video_frames", decode)
-    config = WSA1_5DatasetConfig(repo_id="test", view_keys=["rgb", "", ""], motion_log_every=0,
+    config = WSA1_5DatasetConfig(repo_id="test", view_keys=["rgb", "", ""],
                                frame_stride=frame_stride, future_frames=future_frames, use_subtask=True)
     return WSA1_5Dataset(base, config, include_3d_targets=include_3d_targets), seen
 
@@ -88,6 +88,34 @@ def test_boundaries_targets_and_timestamps(tmp_path, monkeypatch):
     assert ds[10]["subtask_id"] == 1
     assert "left hand" in ds[10]["condition_text"]
     assert ds[0]["future_frame_valid"].all()
+
+
+@pytest.mark.parametrize("mode, wrist_reads", [("single_view", 0), ("multi_view_condition", 1), ("multi_view_predict", 9)])
+def test_view_mode_controls_wrist_decode_and_supervision(tmp_path, monkeypatch, mode, wrist_reads):
+    template, seen = make_data(tmp_path, monkeypatch, frame_stride=4, future_frames=8)
+    for key in ("left_wrist", "right_wrist"):
+        template.base.meta.features[key] = {"dtype": "video", "shape": [16, 16, 3]}
+        template.base.meta.episodes[0][f"videos/{key}/from_timestamp"] = 2.0
+    config = replace(template.config, view_keys=["rgb", "left_wrist", "right_wrist"],
+                     rgb_height=64 if mode == "single_view" else 96, rgb_width=64)
+    dataset = WSA1_5Dataset(template.base, config, rgb_view_mode=mode)
+    sample = dataset[0]
+    targets = sample["targets"]
+    reads = {path.split("\\")[-1].split("/")[-1]: len(ts) for path, ts in seen}
+    assert reads == {"rgb": 9, "observation.motion": 8, **(
+        {"left_wrist": wrist_reads, "right_wrist": wrist_reads} if wrist_reads else {})}
+    assert sample["observed_valid"].all()
+    assert targets["rgb_valid"][..., :64, :].all()
+    if mode == "multi_view_condition":
+        assert not targets["rgb_valid"][..., 64:, :].any()
+        assert (targets["future_rgb"][..., 64:, :] == -1).all()
+    else:
+        assert targets["rgb_valid"].all()
+    assert targets["motion_valid"].all()
+    assert len(targets["goal_rgb_views"]) == 1
+    assert targets["goal_view_valid"].item()
+    assert sample["goal_timestamp"] == pytest.approx(32 / 30)
+    assert not dataset[8]["targets"]["goal_view_valid"].item()
 
 
 @pytest.mark.parametrize("pixel", [0.0, 0.5, 1.0])
@@ -256,7 +284,7 @@ def test_stage1_3d_uses_last_video_frame_or_masks_padding(tmp_path, monkeypatch,
         goal_is_valid = index + 4 < 40
         assert sample["targets"]["goal_view_valid"].tolist() == [goal_is_valid]
         assert ("Subtask:" in sample["condition_text"]) == (annotations and use_subtask)
-        assert "Task: knit" in sample["condition_text"]
+        assert sample["condition_text"].startswith(condition_text({"task_instruction": "knit"}))
         assert "state" not in sample and "action" not in sample["targets"]
         goal, = sample["targets"]["goal_rgb_views"]
         expected = min(index + 4, 39)

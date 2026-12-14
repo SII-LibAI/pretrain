@@ -7,10 +7,54 @@ import pytest
 import torch
 from torch import nn
 
-from lerobot.policies.wsa1_5.initialization import LoRALinear, initialize_action_from_rgb, interpolate_wan_state, load_world_policy
+from lerobot.policies.wsa1_5.initialization import (
+    LoRALinear, initialize_action_from_rgb, interpolate_wan_state, load_world_policy, read_openhuman_video_weights,
+)
 from lerobot.policies.wsa1_5.modeling_wsa1_5 import WSA1_5_Policy, WorldComponents, construction_dtype
 from test_wsa1_5_experts import small_flow
 from test_wsa1_5_policy_contract import small_config
+
+
+def test_independent_openhuman_video_and_wsa_action_initialization(tmp_path, monkeypatch, caplog):
+    from test_wsa1_5_action import action_config, action_policy
+
+    module = "lerobot.policies.wsa1_5.modeling_wsa1_5"
+    donor = action_policy(lambda_rgb=1.0)
+    with torch.no_grad():
+        for parameter in donor.action_expert.parameters():
+            parameter.fill_(0.2)
+        for parameter in donor.proprio_encoder.parameters():
+            parameter.fill_(0.3)
+    donor_dir = tmp_path / "action"
+    donor.save_pretrained(donor_dir)
+    wanted_wan = {name: torch.full_like(tensor, 0.5) for name, tensor in donor.flow.rgb.state_dict().items()}
+    video_path, vae_path = tmp_path / "midtrained/step_010000.pt", tmp_path / "vae.pth"
+    video_path.parent.mkdir()
+    torch.save({"step": 10000, "mot": {**{f"mixtures.video.{name}": tensor for name, tensor in wanted_wan.items()},
+                                       "mixtures.action.extra.weight": torch.ones(1)}}, video_path)
+    torch.save({"model.weight": torch.ones(2, 2), "model.bias": torch.zeros(2)}, vae_path)
+    monkeypatch.setattr(f"{module}.wan_video_dit_state_dict_converter",
+                        lambda *args: pytest.fail("OpenHuman-WAM supplies native Wan names"))
+    monkeypatch.setattr(f"{module}.initialize_action_from_rgb",
+                        lambda *args: pytest.fail("Explicit Action donor must take precedence"))
+    monkeypatch.setattr("lerobot.policies.wsa1_5.vendor.wan_video_vae.WanVideoVAE38",
+                        lambda: nn.ModuleDict({"model": nn.Linear(2, 2)}))
+    config = action_config(openhuman_video_checkpoint=str(video_path), vae_path=str(vae_path),
+                           rgb_view_mode="multi_view_condition", num_history_frame=0,
+                           action_init_checkpoint_path=str(donor_dir))
+    caplog.set_level("INFO")
+    policy = WSA1_5_Policy(config)
+    assert f"OpenHuman-WAM RGB Wan DiT ({video_path}) missing=[] unexpected=[]" in caplog.text
+    torch.testing.assert_close(policy.flow.rgb.state_dict(), wanted_wan)
+    torch.testing.assert_close(policy.action_expert.state_dict(), donor.action_expert.state_dict())
+    torch.testing.assert_close(policy.proprio_encoder.state_dict(), donor.proprio_encoder.state_dict())
+
+
+def test_openhuman_checkpoint_rejects_missing_video(tmp_path):
+    path = tmp_path / "video.pt"
+    torch.save({"mot": {"mixtures.action.weight": torch.ones(1)}}, path)
+    with pytest.raises(ValueError, match="has no mot/mixtures.video"):
+        read_openhuman_video_weights(path)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

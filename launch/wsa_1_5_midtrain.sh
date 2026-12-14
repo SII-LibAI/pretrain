@@ -15,7 +15,23 @@ if [[ -n "${RESUME_CONFIG:-}" ]]; then
     TRAIN_ARGS=(--config_path="$RESUME_CONFIG" --resume=true)
 else
     INIT_CHECKPOINT_PATH="${INIT_CHECKPOINT_PATH:-null}"
-    : "${RETARGET_STATS_DIR:?Set RETARGET_STATS_DIR to the output of util_scripts/compute_wsa1_5_human_eef_stats.py}"
+    if [[ "$INIT_CHECKPOINT_PATH" == null ]]; then
+        INIT_VIDEO_CHECKPOINT="${INIT_VIDEO_CHECKPOINT-/inspire/hdd/global_user/zhangjianing-253108140206/dataset/model/human-wam/pretrained/step_040000.pt}"
+    fi
+    if [[ -n "${INIT_VIDEO_CHECKPOINT:-}" ]]; then
+        ACTION_INIT_CHECKPOINT_PATH="${ACTION_INIT_CHECKPOINT_PATH-/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/outputs/wsa1_5_midtrain/2026_11_30_08_55_33/checkpoints/030000/pretrained_model}"
+        RGB_VIEW_MODE="${RGB_VIEW_MODE:-multi_view_condition}"
+        USE_SUBTASK="${USE_SUBTASK:-false}"
+        FRAME_STRIDE="${FRAME_STRIDE:-4}"
+        NUM_HISTORY_FRAME="${NUM_HISTORY_FRAME:-0}"
+        if [[ "$RGB_VIEW_MODE" == single_view ]]; then
+            RGB_HEIGHT="${RGB_HEIGHT:-256}"
+        fi
+        if [[ "$RGB_VIEW_MODE" == single_view || "$RGB_VIEW_MODE" == multi_view_condition ]]; then
+            RGB_WIDTH="${RGB_WIDTH:-352}"
+        fi
+    fi
+    RETARGET_STATS_DIR="${RETARGET_STATS_DIR:-/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/stats/midtrain_delta_h32_s3_r1_active}"
     DATA_ROOT="${DATA_ROOT:-/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/data/pre-train}"
     DATASET_REPO_ID="${DATASET_REPO_ID:-}"
     if [[ -z "$DATASET_REPO_ID" ]]; then
@@ -46,6 +62,8 @@ with open(sys.argv[1], "w", encoding="utf-8") as output:
         --policy.num_history_frame="${NUM_HISTORY_FRAME:-4}" --policy.history_frame_stride="${HISTORY_FRAME_STRIDE:-4}"
         --policy.sparse_frame_encoding="${SPARSE_FRAME_ENCODING:-joint}"
         --policy.action_mode="${ACTION_MODE:-delta}"
+        --policy.rgb_view_mode="${RGB_VIEW_MODE:-multi_view_predict}"
+        --policy.packed_wrist_encode_separately="${PACKED_WRIST_ENCODE_SEPARATELY:-false}"
         --policy.future_frames="${FUTURE_FRAMES:-8}"
         --policy.rgb_height="${RGB_HEIGHT:-384}" --policy.rgb_width="${RGB_WIDTH:-320}"
         --policy.motion_height="${MOTION_HEIGHT:-192}" --policy.motion_width="${MOTION_WIDTH:-160}"
@@ -61,8 +79,8 @@ with open(sys.argv[1], "w", encoding="utf-8") as output:
         --policy.gradient_checkpointing="${GRADIENT_CHECKPOINTING:-true}"
         --policy.gradient_accumulation_steps="${GRAD_ACCUM_STEPS:-1}"
         --dataset.type=wsa1_5 --dataset.root="$DATA_ROOT" --yaml_path="$DATASET_CONFIG_PATH"
-        --dataset.action_mode="${ACTION_MODE:-delta}"
         --dataset.use_external_stats=true
+        --dataset.motion_key="${MOTION_KEY:-observation.motion}"
         --dataset.retarget_stats_dir="$RETARGET_STATS_DIR"
         --dataset.annotation_row_group_cache_size="${ANNOTATION_ROW_GROUP_CACHE_SIZE:-3}"
         --dataset.future_frames="${FUTURE_FRAMES:-8}" --dataset.frame_stride="${FRAME_STRIDE:-6}"
@@ -78,6 +96,8 @@ with open(sys.argv[1], "w", encoding="utf-8") as output:
         --log_freq="${LOG_FREQ:-50}" --save_freq="${SAVE_FREQ:-10000}" --eval_freq="${EVAL_FREQ:-1000}"
         --wandb.enable="${WANDB_ENABLE:-true}" --wandb.mode="${WANDB_MODE:-offline}"
     )
+    [[ -z "${INIT_VIDEO_CHECKPOINT:-}" ]] || TRAIN_ARGS+=(--policy.openhuman_video_checkpoint="$INIT_VIDEO_CHECKPOINT")
+    [[ -z "${ACTION_INIT_CHECKPOINT_PATH:-}" ]] || TRAIN_ARGS+=(--policy.action_init_checkpoint_path="$ACTION_INIT_CHECKPOINT_PATH")
     [[ -z "${ACTION_SCHEDULER_WARMUP_STEPS:-}" ]] || TRAIN_ARGS+=(--policy.action_scheduler_warmup_steps="$ACTION_SCHEDULER_WARMUP_STEPS")
     [[ -z "${ACTION_SCHEDULER_DECAY_STEPS:-}" ]] || TRAIN_ARGS+=(--policy.action_scheduler_decay_steps="$ACTION_SCHEDULER_DECAY_STEPS")
     [[ -z "${WEIGHT_RULES_PATH:-}" ]] || TRAIN_ARGS+=(--dataset.weight_rules_path="$WEIGHT_RULES_PATH")

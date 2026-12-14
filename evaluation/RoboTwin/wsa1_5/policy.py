@@ -11,7 +11,7 @@ import torch
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.dataset_schemas import get_schema
 from lerobot.policies.wsa1_5.configuration_wsa1_5 import WSA1_5Config
-from lerobot.policies.wsa1_5.dataset_wsa1_5 import ActionCodec, action_prompt, compose_rgb_views
+from lerobot.policies.wsa1_5.dataset_wsa1_5 import ActionCodec, compose_rgb_views, condition_text
 from lerobot.policies.wsa1_5.initialization import load_report, read_checkpoint
 from lerobot.policies.wsa1_5.modeling_wsa1_5 import WSA1_5_Policy, construction_dtype
 from lerobot.policies.wsa1_5.text_embeddings import TextEmbeddingCache, encode_text, text_embedding_path
@@ -60,6 +60,8 @@ def select_control(codec, requested):
 def build_observation(observation, codec, view_keys, config):
     """Match training's RGB canvas, missing-camera mask and state normalization."""
     views, flags = [], []
+    if config.rgb_view_mode == "single_view":
+        view_keys = [view_keys[0], "", ""]
     for key in view_keys:
         image = observation["observation"].get(CAMERAS[key], {}).get("rgb") if key else None
         if image is None:
@@ -73,7 +75,8 @@ def build_observation(observation, codec, view_keys, config):
         flags.append(True)
     if not flags[0]:
         raise ValueError("RoboTwin observation requires the main image0 camera")
-    canvas, valid = compose_rgb_views(views, torch.tensor(flags), config.rgb_height, config.rgb_width)
+    canvas, valid = compose_rgb_views(views, torch.tensor(flags), config.rgb_height, config.rgb_width,
+                                      view_mode=config.rgb_view_mode)
     raw_state = {}
     if JOINT_STATE in codec.state_keys:
         state = np.asarray(observation["joint_action"]["vector"], dtype=np.float32)
@@ -224,7 +227,7 @@ class WSA1_5Agent:
         batch = {key: value.to(self.device) for key, value in batch.items()}
         self.history.append(batch["observed_rgb"], batch["observed_valid"])
         if not self.actions:
-            text = action_prompt(instruction, self.codec.control_mode, self.config.action_mode)
+            text = condition_text({"task_instruction": instruction})
             batch["condition_text"] = [text]
             batch.update(self.text_condition(text))
             if self.config.num_history_frame:

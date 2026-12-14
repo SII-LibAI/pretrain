@@ -37,6 +37,41 @@ def read_checkpoint(path):
     return state
 
 
+def read_openhuman_video_weights(path):
+    """Read the Vanilla video DiT from the trainer's weight-only checkpoint."""
+    payload = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    if isinstance(payload, dict) and isinstance(payload.get("mot"), dict):
+        prefix = "mixtures.video."
+        state = {key.removeprefix(prefix): value for key, value in payload["mot"].items() if key.startswith(prefix)}
+        if state:
+            return state
+    if isinstance(payload, dict) and isinstance(payload.get("dit"), dict) and payload["dit"]:
+        return payload["dit"]
+    raise ValueError(f"OpenHuman-WAM checkpoint has no mot/mixtures.video or dit weights: {path}")
+
+
+def load_action_expert_weights(policy, directory):
+    """Load only WSA Action and its proprioception projection."""
+    import json
+    from safetensors import safe_open
+
+    directory = Path(directory)
+    source = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+    if source.get("type") != "WSA_1_5" or not source.get("enable_action"):
+        raise ValueError("action_init_checkpoint_path requires a trained WSA1.5 Action checkpoint")
+    if source.get("action_space") == "unified72" and source.get("active_head") is True:
+        for name in ("state_dim", "action_dim"):
+            source.setdefault(f"max_{name}", source.get(name))
+    for field in ("max_state_dim", "max_action_dim", "action_mode"):
+        if source.get(field) != getattr(policy.config, field):
+            raise ValueError(f"Action checkpoint {field} does not match the target policy")
+    with safe_open(str(directory / "model.safetensors"), framework="pt", device="cpu") as checkpoint:
+        for prefix, expert in (("action_expert.", policy.action_expert), ("proprio_encoder.", policy.proprio_encoder)):
+            state = {key.removeprefix(prefix): checkpoint.get_tensor(key)
+                     for key in checkpoint.keys() if key.startswith(prefix)}
+            load_report(expert, state, name=f"WSA Action initialization {prefix[:-1]}", strict=True)
+
+
 def load_stage1_policy(module, directory):
     """Load matching world weights; omit source UMT5 only for an offline-text target."""
     import json

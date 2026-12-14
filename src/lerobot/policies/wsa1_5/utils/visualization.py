@@ -72,7 +72,7 @@ def save_training_sample(batch, dataset, output_dir, step):
         "rgb_grid_columns": 4, "rgb_grid_order": "current, then future frames in time order; row-major",
         "frame_timestamps": batch["frame_timestamps"][index].detach().cpu().tolist(),
         "future_frame_valid": batch["future_frame_valid"][index].detach().cpu().tolist(),
-        "view_keys": source.view_keys,
+        "view_keys": source.view_keys, "rgb_view_mode": source.rgb_view_mode,
         "observed_view_valid": [bool(key and key in source.meta.features) for key in source.view_keys],
         "current_motion_valid": bool(motion_valid[0]), "goal_view_valid": goal_valid,
         "future_motion_valid": batch["targets"]["motion_valid"][index].detach().cpu().tolist(),

@@ -7,7 +7,6 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 PROMPT_VERSION = "wsa1_5.egocentric-task.v2"
-PROMPT_PREFIX = "An egocentric video of an agent carrying out the following task."
 
 
 def text_embedding_path(directory, text):

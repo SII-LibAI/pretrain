@@ -93,7 +93,8 @@ def main():
         _apply_dataset_stats_overrides(training, base)
     # Keep the configured training augmentation; teacher and offline embeddings are not needed to inspect pixels/text.
     dataset = WSA1_5Dataset(base, data, include_3d_targets=False, text_embedding_shape=None,
-                           action_config=policy if policy.enable_action else None, training=True)
+                           action_config=policy if policy.enable_action else None, training=True,
+                           rgb_view_mode=policy.rgb_view_mode)
     if args.frame_index is None:
         position = int(rng.integers(len(dataset)))
     else:

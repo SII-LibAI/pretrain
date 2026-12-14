@@ -26,7 +26,7 @@ from lerobot.transforms.core import NormalizeTransformFn
 
 from .action_geometry import action_stats_metadata, eef_from_xyzw, eef_to_xyzw, transform_action
 from .configuration_wsa1_5 import WSA1_5DatasetConfig
-from .text_embeddings import PROMPT_PREFIX, PROMPT_VERSION, TextEmbeddingCache
+from .text_embeddings import PROMPT_VERSION, TextEmbeddingCache
 from .utils.temporal import history_indices
 from .utils.video import decode_video_frames
 from .utils.visual_augmentation import (
@@ -36,18 +36,24 @@ from .utils.visual_augmentation import (
 HAND_NAMES = {0: "left hand", 1: "right hand", 2: "both hands"}
 
 
-def compose_rgb_views(views, valid, height=384, width=320):
-    """Place the main view above the two wrist views."""
-    if len(views) != 3 or len(valid) != 3 or height % 3 or width % 2:
+def compose_rgb_views(views, valid, height=384, width=320, *, view_mode="multi_view_predict"):
+    """Build the Wan input from one head image or a WSA T-shaped canvas."""
+    if len(views) != 3 or len(valid) != 3:
         raise ValueError("Expected three ordered views and a valid WSA canvas size")
-    sizes = [(height * 2 // 3, width), (height // 3, width // 2), (height // 3, width // 2)]
+    if view_mode == "single_view":
+        sizes = [(height, width)]
+        regions = [(slice(None), slice(None))]
+    else:
+        if height % 3 or width % 2:
+            raise ValueError("Expected three ordered views and a valid WSA canvas size")
+        split = height * 2 // 3
+        sizes = [(split, width), (height - split, width // 2), (height - split, width // 2)]
+        regions = [(slice(0, split), slice(None)), (slice(split, None), slice(0, width // 2)),
+                   (slice(split, None), slice(width // 2, None))]
     length = views[0].shape[0]
     canvas = views[0].new_zeros((length, 3, height, width), dtype=torch.float32)
     pixels_valid = torch.zeros((length, 1, height, width), dtype=torch.bool, device=views[0].device)
-    regions = [(slice(0, height * 2 // 3), slice(None)),
-               (slice(height * 2 // 3, None), slice(0, width // 2)),
-               (slice(height * 2 // 3, None), slice(width // 2, None))]
-    for view, is_valid, size, (rows, cols) in zip(views, valid, sizes, regions, strict=True):
+    for view, is_valid, size, (rows, cols) in zip(views[:len(sizes)], valid[:len(sizes)], sizes, regions, strict=True):
         if view.ndim != 4 or view.shape[1] != 3:
             raise ValueError("Each view must have shape [T,3,H,W]")
         mask = torch.as_tensor(is_valid, device=view.device)
@@ -55,7 +61,17 @@ def compose_rgb_views(views, valid, height=384, width=320):
             raise TypeError("RGB view validity must be boolean")
         mask = mask.expand(view.shape[0]).reshape(-1, 1, 1, 1)
         if mask.any():
-            patch = F.interpolate(view.float(), size=size, mode="bilinear", align_corners=False)
+            if view_mode == "single_view":
+                from torchvision.transforms import functional as VF
+                from torchvision.transforms import InterpolationMode
+
+                h, w = view.shape[-2:]
+                scale = max(height / h, width / w)
+                resized = VF.resize(view.float(), [int(h * scale + .5), int(w * scale + .5)],
+                                    interpolation=InterpolationMode.BICUBIC, antialias=True)
+                patch = VF.center_crop(resized, size).clamp(0, 1)
+            else:
+                patch = F.interpolate(view.float(), size=size, mode="bilinear", align_corners=False)
             canvas[:, :, rows, cols] = patch.masked_fill(~mask, 0)
             pixels_valid[:, :, rows, cols] = mask
     return canvas, pixels_valid
@@ -84,7 +100,7 @@ def condition_text(episode, subtask=None):
     task = episode.get("task_instruction")
     if not isinstance(task, str) or not task.strip():
         raise ValueError("Prompt requires a nonempty original task instruction")
-    prefix = f"{PROMPT_PREFIX}\nTask: {task}"
+    prefix = f"A video recorded from a robot's point of view executing the following instruction: {task}"
     if subtask is None:
         return prefix
     instruction = subtask.get("subtask_text", "") or ""
@@ -142,19 +158,6 @@ def control_mode(schema):
     if schema.action_mode not in modes:
         raise ValueError(f"Unsupported control mode {schema.action_mode!r} for schema {schema.robot_type}")
     return modes[schema.action_mode]
-
-
-def action_prompt(task, mode, action_mode, *, annotation=None, subtask=None):
-    if not isinstance(task, str) or not task.strip():
-        raise ValueError("Action prompt requires an actual task instruction")
-    text = condition_text({**(annotation or {}), "task_instruction": task}, subtask)
-    return _action_condition(text, mode, action_mode)
-
-
-def _action_condition(text, mode, action_mode):
-    if mode not in {"joint", "endpose_effector", "joint_and_endpose_effector"} or action_mode not in {"abs", "delta"}:
-        raise ValueError("Invalid control/action mode")
-    return f"{text}\nControl Mode: {mode}\nAction Mode: {action_mode}"
 
 
 def _reorder(value, spec, dim):
@@ -313,8 +316,9 @@ class LoadedEpisodeMetadata:
 
 class WSA1_5Dataset(Dataset):
     def __init__(self, base, config: WSA1_5DatasetConfig, *, include_3d_targets=True, text_embedding_shape=None,
-                 action_config=None, training=True):
+                 action_config=None, training=True, rgb_view_mode="multi_view_predict"):
         self.base, self.config = base, config
+        self.rgb_view_mode = rgb_view_mode
         if type(training) is not bool:
             raise TypeError("training must be boolean")
         self.augmentation_config = (
@@ -327,8 +331,6 @@ class WSA1_5Dataset(Dataset):
         self.retarget_source = None
         self.head_codec = None
         if action_config is not None:
-            if config.action_mode != action_config.action_mode:
-                raise ValueError("dataset.action_mode and policy.action_mode must match")
             if (Path(base.root) / "meta/annotations/action.parquet").is_file():
                 from lerobot.datasets.retarget_actions import HumanEEFActionSource, WSA_HEAD_SCHEMA
 
@@ -415,6 +417,8 @@ class WSA1_5Dataset(Dataset):
                 self.view_keys.append(candidates[0] if candidates else "")
         if not self.view_keys[0]:
             raise ValueError(f"{self.repo_id}: WSA1.5 requires the main image0 camera")
+        if self.rgb_view_mode == "single_view":
+            self.view_keys[1:] = ["", ""]
         for key in self.view_keys:
             if key and key in base.meta.features and base.meta.features[key]["dtype"] != "video":
                 raise ValueError(f"WSA V3 adapter expects a video feature for {key}")
@@ -469,7 +473,6 @@ class WSA1_5Dataset(Dataset):
             self.text_embeddings = TextEmbeddingCache(self.root / config.text_embedding_dir, *text_embedding_shape)
             self.text_embeddings.require(self.segments[index].text for index in np.unique(self.segment_for_sample))
         self.delta_indices = {config.motion_key: [i * config.frame_stride for i in range(1, config.future_frames + 1)]}
-        self._motion_reads = 0
         logging.info("[WSA data] repo=%s samples=%d views=%s sidecar_sha256=%s",
                      self.repo_id, len(self), self.view_keys, self.sidecar_digest)
 
@@ -511,8 +514,8 @@ class WSA1_5Dataset(Dataset):
                 occupied[first:last + 1] = True
                 text_annotation = resolve_subtask_annotation(annotation, self.meta.episodes[ep])
                 self._add_segment(Segment(int(ep), int(start + first), int(start + last),
-                                          sid, self._condition_text(text_annotation, subtask), True))
-            # Uncovered frames retain the original task; endpoint fallback is decided per sample.
+                                          sid, condition_text(text_annotation, subtask), True))
+            # Uncovered frames retain the original task.
             missing = np.flatnonzero(~occupied)
             for run in np.split(missing, np.flatnonzero(np.diff(missing) > 1) + 1):
                 if len(run):
@@ -522,7 +525,7 @@ class WSA1_5Dataset(Dataset):
         tasks = episode_task_texts(annotation, self.meta.episodes[ep])
         if len(tasks) == 1:
             self._add_segment(Segment(ep, int(start + run[0]), int(start + run[-1]),
-                                      -1, self._condition_text({"task_instruction": tasks[0]}), False))
+                                      -1, condition_text({"task_instruction": tasks[0]}), False))
             return
         # Multiple tasks in one episode must follow the frame's actual task_index.
         column = "task_index"
@@ -542,16 +545,7 @@ class WSA1_5Dataset(Dataset):
             if task not in tasks:
                 raise ValueError(f"Episode {ep} frame task is absent from episode tasks")
             self._add_segment(Segment(ep, int(start + run[lo]), int(start + run[hi - 1]),
-                                      -1, self._condition_text({"task_instruction": task}), False))
-
-    def _condition_text(self, annotation, subtask=None):
-        if not self.config.use_subtask:
-            subtask = None
-        if self.action_config is None:
-            return condition_text(annotation, subtask)
-        schema = self.retarget_source.schema if self.retarget_source is not None else self.action_codec.schema
-        return action_prompt(annotation["task_instruction"], control_mode(schema),
-                             self.action_config.action_mode, annotation=annotation, subtask=subtask)
+                                      -1, condition_text({"task_instruction": task}), False))
 
     def _add_segment(self, segment):
         self.segments.append(segment)
@@ -639,22 +633,19 @@ class WSA1_5Dataset(Dataset):
             history, history_valid = history_indices(idx - first, cfg.num_history_frame, cfg.history_frame_stride)
             history_count = cfg.num_history_frame
             all_ts = np.concatenate((all_ts, self.timestamps[first + history[:-1]]))
-        views, view_valid = zip(*(self._decode(key, all_ts, segment.episode) for key in self.view_keys), strict=True)
+        window_length = 1 + self.config.future_frames
+        views, view_valid = self._decode_rgb_window(all_ts, window_length, segment.episode)
         augment_params = None
         if self.augmentation_config is not None:
             shapes = {name: view.shape[-2:] for name, view, valid in
                       zip(CAMERA_WEIGHTS, views, view_valid, strict=True) if valid.any()}
             augment_params = sample_pixel_augmentation(self.augmentation_config, shapes)
             views = self._augment_views(views, view_valid, augment_params)
-        window_length = 1 + self.config.future_frames
         canvas, pixels_valid = compose_rgb_views([view[:window_length] for view in views],
                                                  [mask[:window_length] for mask in view_valid],
-                                                 self.config.rgb_height, self.config.rgb_width)
+                                                 self.config.rgb_height, self.config.rgb_width, view_mode=self.rgb_view_mode)
         normalized = canvas * 2 - 1
         motion, motion_valid = self._decode(self.config.motion_key, future_ts, segment.episode)
-        # self._motion_reads += 1
-        # if self.config.motion_log_every > 0 and self._motion_reads % self.config.motion_log_every == 1:
-        #     logging.info("[WSA motion] repo=%s ep=%s decoded=[%.6f,%.6f]",self.repo_id, segment.episode, motion.min(), motion.max())
         motion = F.interpolate(motion, size=(self.config.motion_height, self.config.motion_width),
                                mode="bilinear", align_corners=False)
         motion_valid &= valid_time
@@ -676,7 +667,7 @@ class WSA1_5Dataset(Dataset):
                 history_canvas, history_pixels = compose_rgb_views(
                     [view[window_length:window_length + history_count] for view in views],
                     [mask[window_length:window_length + history_count] for mask in view_valid],
-                    self.config.rgb_height, self.config.rgb_width)
+                    self.config.rgb_height, self.config.rgb_width, view_mode=self.rgb_view_mode)
                 condition["history_rgb"] = history_canvas * 2 - 1
                 condition["history_valid"] = history_pixels & history_valid[:-1, None, None, None]
             condition.update(self._action_sample(idx, segment, targets))
@@ -691,6 +682,19 @@ class WSA1_5Dataset(Dataset):
             "metadata_valid": segment.metadata_valid, "sidecar_digest": self.sidecar_digest,
             "prompt_version": PROMPT_VERSION,
         }
+
+    def _decode_rgb_window(self, timestamps, window_length, episode):
+        if self.rgb_view_mode != "multi_view_condition":
+            return tuple(zip(*(self._decode(key, timestamps, episode) for key in self.view_keys), strict=True))
+        main = self._decode(self.view_keys[0], timestamps, episode)
+        observed_times = np.concatenate((timestamps[:1], timestamps[window_length:]))
+        wrists = []
+        for key in self.view_keys[1:]:
+            frames, valid = self._decode(key, observed_times, episode)
+            zeros = frames.new_zeros((window_length - 1, *frames.shape[1:]))
+            wrists.append((torch.cat((frames[:1], zeros, frames[1:])),
+                           torch.cat((valid[:1], valid.new_zeros(window_length - 1), valid[1:]))))
+        return tuple(zip(main, *wrists, strict=True))
 
     @staticmethod
     def _augment_views(views, masks, params):

@@ -140,5 +140,5 @@ def test_action_checkpoint_future_does_not_require_target_stats(tmp_path, monkey
         script.load_observation(args, config)
     args.external_stats_path = tmp_path / "action_stats.json"
     _, _, prompt, _, _, reference = script.load_observation(args, config)
-    assert "Control Mode: endpose_effector" in prompt and "Action Mode: delta" in prompt
+    assert prompt == condition_text({"task_instruction": "knit"})
     assert script.load_action_condition(reference, config)["state"].shape == (1, 79)

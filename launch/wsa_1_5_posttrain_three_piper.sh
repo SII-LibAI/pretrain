@@ -9,8 +9,8 @@ set -euo pipefail
 # torchrun --standalone --nnodes=1 --nproc_per_node=4 util_scripts/precompute_wsa1_5_text_embeddings.py \
 #   --data-root "$DATA_ROOT" --text-encoder-path "$WAN_MODEL_PATH/models_t5_umt5-xxl-enc-bf16.pth" \
 #   --tokenizer-path "$WAN_MODEL_PATH/google/umt5-xxl" \
-#   --enable-action --action-mode "$ACTION_MODE" --no-use-subtask --batch-size 8
-# 如果 checkpoint 的 max_text_length 不是 512，预计算时加 --max-text-length 并使用同一个值。
+#   --batch-size 8
+# 如果 checkpoint 的 max_text_length 不是 128，预计算时加 --max-text-length 并使用同一个值。
 #
 # INIT_CHECKPOINT_PATH=/path/to/pretrained_model \
 # OUTPUT_DIR=outputs/wsa1_5_three_piper/run1 PROC_PER_NODE=8 \
@@ -99,6 +99,8 @@ if lambda_3d > 0 and not Path(omega_path).is_file():
     sys.exit("Set OMEGA_CHECKPOINT_PATH to a VGGT-Omega checkpoint when LAMBDA_3D > 0")
 policy.update(
     init_checkpoint_path=str(source_dir), pretrained_path=None, push_to_hub=False,
+    openhuman_video_checkpoint=None, action_init_checkpoint_path=None,
+    packed_wrist_encode_separately={"true": True, "false": False}[os.getenv("PACKED_WRIST_ENCODE_SEPARATELY", "true")],
     enable_action=True, max_state_dim=79, max_action_dim=79,
     action_mode=os.environ["ACTION_MODE"], action_chunk_size=int(os.environ["ACTION_CHUNK_SIZE"]),
     action_frame_stride=int(os.environ["ACTION_FRAME_STRIDE"]), load_text_encoder=False,
@@ -116,7 +118,7 @@ for key in ("rgb_lr", "motion_lr", "goal_lr", "heads_lr", "action_lr",
         policy[key] = float(value)
 dataset = dict(
     type="wsa1_5", root=data_root, repo_id=" ".join(sorted(repos)), video_backend="pyav",
-    action_mode=policy["action_mode"], use_external_stats=True, external_stats_path=str(stats_path),
+    use_external_stats=True, external_stats_path=str(stats_path),
     use_subtask=False, frame_stride=int(os.getenv("FRAME_STRIDE", "4")),
     **{key: policy[key] for key in ("future_frames", "rgb_height", "rgb_width", "motion_height", "motion_width")},
 )

@@ -30,7 +30,7 @@ def main():
     from lerobot.configs.policies import PreTrainedConfig
     from lerobot.datasets.factory import _apply_dataset_stats_overrides
     from lerobot.policies.wsa1_5.configuration_wsa1_5 import WSA1_5Config
-    from lerobot.policies.wsa1_5.dataset_wsa1_5 import ActionCodec, action_prompt
+    from lerobot.policies.wsa1_5.dataset_wsa1_5 import ActionCodec, condition_text
     from lerobot.policies.wsa1_5.modeling_wsa1_5 import WSA1_5_Policy
     from lerobot.policies.wsa1_5.text_embeddings import TextEmbeddingCache
 
@@ -60,7 +60,7 @@ def main():
     if cfg.num_history_frame:
         batch.update(history_rgb=inputs["history_rgb"], history_valid=inputs["history_valid"])
     batch["state"] = torch.stack(states)
-    batch["condition_text"] = [action_prompt(task, codec.control_mode, cfg.action_mode) for task in tasks]
+    batch["condition_text"] = [condition_text({"task_instruction": task}) for task in tasks]
     if not cfg.load_text_encoder:
         cache = TextEmbeddingCache(args.text_cache or args.dataset_root / "meta/wsa1_5_text_embeddings",
                                    cfg.max_text_length, cfg.text_dim)

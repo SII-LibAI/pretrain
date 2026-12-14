@@ -61,7 +61,6 @@ def load_observation(args, config):
 
         if (root / "meta/annotations/action.parquet").is_file():
             raise ValueError("--with-action requires a native robot dataset, not retarget annotations")
-        data.action_mode = config.action_mode
         stats_path = args.external_stats_path or args.checkpoint / "stats.json"
         if args.external_stats_path is not None and not stats_path.is_file():
             raise FileNotFoundError(stats_path)
@@ -75,7 +74,7 @@ def load_observation(args, config):
                              "provide --external-stats-path for this dataset and action mode")
         base.meta.stats.update(stats)
     dataset = WSA1_5Dataset(base, data, include_3d_targets=False, training=False,
-                           action_config=config if args.with_action else None)
+                           action_config=config if args.with_action else None, rgb_view_mode=config.rgb_view_mode)
     if not len(dataset):
         raise ValueError(f"episode {episode} contains no eligible frames: {root}")
     if args.frame_index is None:
@@ -91,12 +90,12 @@ def load_observation(args, config):
     # Read only current RGB; __getitem__ would also decode future supervision and motion.
     views, flags = zip(*(dataset._decode(key, [dataset.timestamps[index]], episode)
                          for key in dataset.view_keys), strict=True)
-    canvas, valid = compose_rgb_views(views, flags, config.rgb_height, config.rgb_width)
+    canvas, valid = compose_rgb_views(views, flags, config.rgb_height, config.rgb_width, view_mode=config.rgb_view_mode)
     future_indices, future_valid, _ = dataset._future_window(index, episode)
     source = {"dataset_root": str(root), "episode_index": episode, "frame_index": frame,
               "start_timestamp": float(dataset.timestamps[index]), "frame_stride": data.frame_stride,
               "future_frame_offsets": [i * data.frame_stride for i in range(1, config.future_frames + 1)],
-              "view_keys": dataset.view_keys,
+              "view_keys": dataset.view_keys, "rgb_view_mode": config.rgb_view_mode,
               "goal_reference_frame_index": int(dataset.frame_indices[future_indices[-1]]) if future_valid[-1] else None}
     from lerobot.policies.wsa1_5.teacher import preprocess_omega_views
 
@@ -121,7 +120,7 @@ def load_action_condition(reference, config):
         indices, time_valid = history_indices(index - first, config.num_history_frame, config.history_frame_stride)
         timestamps = dataset.timestamps[first + indices[:-1]]
         views, flags = zip(*(dataset._decode(key, timestamps, episode) for key in dataset.view_keys), strict=True)
-        rgb, valid = compose_rgb_views(views, flags, config.rgb_height, config.rgb_width)
+        rgb, valid = compose_rgb_views(views, flags, config.rgb_height, config.rgb_width, view_mode=config.rgb_view_mode)
         inputs.update(history_rgb=rgb * 2 - 1, history_valid=valid & time_valid[:-1, None, None, None])
     return {key: value[None] for key, value in inputs.items()}
 
@@ -134,8 +133,12 @@ def load_future_gt(reference, episode):
     key = dataset.config.motion_key
     indices, time_valid, _ = dataset._future_window(index, episode)
     timestamps = dataset.timestamps[indices]
-    views, flags = zip(*(dataset._decode(view, timestamps, episode) for view in dataset.view_keys), strict=True)
-    rgb, valid = compose_rgb_views(views, flags, dataset.config.rgb_height, dataset.config.rgb_width)
+    keys = dataset.view_keys
+    if dataset.rgb_view_mode == "multi_view_condition":
+        keys = [keys[0], "", ""]
+    views, flags = zip(*(dataset._decode(view, timestamps, episode) for view in keys), strict=True)
+    rgb, valid = compose_rgb_views(views, flags, dataset.config.rgb_height, dataset.config.rgb_width,
+                                    view_mode=dataset.rgb_view_mode)
     valid &= time_valid[:, None, None, None]
     motion, motion_valid = dataset._decode(key, timestamps, episode)
     motion = F.interpolate(motion, size=(dataset.config.motion_height, dataset.config.motion_width),

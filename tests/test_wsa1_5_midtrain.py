@@ -71,8 +71,7 @@ def test_training_and_stats_share_human_eef_windows(tmp_path, monkeypatch, mode,
     codec = ds.action_codec
     assert first["state"].shape == (79,) and not first["state"][17:].any()
     assert first["targets"]["action_valid_mask"][0].tolist() == codec.action_dims_valid.tolist()
-    assert "Control Mode: endpose_effector" in first["condition_text"]
-    assert first["condition_text"] in dataset_prompts(tmp_path, enable_action=True, action_mode=mode)
+    assert first["condition_text"] in dataset_prompts(tmp_path)
     state, raw = source.read_window(0)
     result = codec.decode(first["targets"]["action"], {"observation.state": state})
     torch.testing.assert_close(result, torch.from_numpy(raw))

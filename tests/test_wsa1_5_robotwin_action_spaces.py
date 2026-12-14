@@ -139,18 +139,3 @@ def test_unified_robotwin_decodes_eef_and_joint_with_shared_grippers(tmp_path, m
     np.testing.assert_allclose(prepare_action(decoded, codec, "joint"), joint.numpy(), atol=1e-6)
     eef_target[[7, 15]] = joint[[6, 13]]
     np.testing.assert_allclose(prepare_action(decoded, codec, "eef"), eef_target.numpy(), atol=1e-6)
-
-
-def test_robotwin_precomputes_prompt_from_schema(tmp_path, monkeypatch, joint_and_eef_schema):
-    from datasets import Dataset
-    from util_scripts import precompute_wsa1_5_text_embeddings as precompute
-
-    (tmp_path / "meta").mkdir()
-    (tmp_path / "meta/info.json").write_text('{"robot_type": "robotwin"}', encoding="utf-8")
-    episodes = Dataset.from_dict({"episode_index": [0], "tasks": [["move"]]})
-    monkeypatch.setattr(precompute, "load_episodes", lambda _: episodes)
-    prompts = precompute.dataset_prompts(tmp_path, enable_action=True)
-    assert len(prompts) == 1 and "Control Mode: endpose_effector" in prompts[0]
-    monkeypatch.setattr("lerobot.dataset_schemas.get_schema", lambda _: joint_and_eef_schema)
-    prompts = precompute.dataset_prompts(tmp_path, enable_action=True)
-    assert len(prompts) == 1 and "Control Mode: joint_and_endpose_effector" in prompts[0]

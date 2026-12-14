@@ -15,13 +15,12 @@ from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.policies.wsa1_5.attention import GROUPS, VISIBLE, build_causal_attention_mask
 from lerobot.policies.wsa1_5.configuration_wsa1_5 import WSA1_5Config, WSA1_5DatasetConfig
-from lerobot.policies.wsa1_5.dataset_wsa1_5 import _reorder, ActionCodec, WSA1_5Dataset, action_prompt, wsa1_5_collate
+from lerobot.policies.wsa1_5.dataset_wsa1_5 import _reorder, ActionCodec, WSA1_5Dataset, condition_text, wsa1_5_collate
 from lerobot.policies.wsa1_5.experts import MotionDiTExpert, RGBVideoExpert, WorldFlow, wan_config
 from lerobot.policies.wsa1_5.future_3d import Future3DExpert
 from lerobot.policies.wsa1_5.initialization import LoRALinear, load_stage1_policy
 from lerobot.policies.wsa1_5.modeling_wsa1_5 import WorldComponents, WSA1_5_Policy
 from lerobot.policies.wsa1_5.utils.temporal import ObservationHistory, history_indices
-from lerobot.policies.wsa1_5.text_embeddings import text_embedding_path
 
 
 def action_config(**overrides):
@@ -77,6 +76,42 @@ def action_batch(cfg):
     out["targets"].update(future_rgb=torch.rand(1, cfg.future_frames, 3, cfg.rgb_height, cfg.rgb_width),
                           rgb_valid=torch.ones(1, cfg.future_frames, 1, cfg.rgb_height, cfg.rgb_width, dtype=torch.bool))
     return out
+
+
+@pytest.mark.parametrize("wrist_separate, wrist_shape", [(False, (1, 3, 1, 32, 64)), (True, (2, 3, 1, 32, 32))])
+def test_openhuman_packs_current_wrists_and_predicts_only_head(monkeypatch, wrist_separate, wrist_shape):
+    policy = action_policy(rgb_view_mode="multi_view_condition", packed_wrist_encode_separately=wrist_separate,
+                           num_history_frame=0, rgb_finetune_mode="full", lambda_rgb=1.0)
+    batch = action_batch(policy.config)
+    batch["observed_valid"][..., 64:, :32] = False
+    inputs, tokens = [], []
+    encode = policy.vae.encode
+    mix = policy.flow.mot.forward
+
+    def record_encode(video):
+        inputs.append(tuple(video.shape))
+        return encode(video)
+
+    def record_tokens(states, *args, **kwargs):
+        tokens.append({group: (state.tokens.shape[1], state.context.shape[1])
+                       for group, state in states.items() if group in {"O", "R", "A"}})
+        assert states["O"].valid.tolist() == [[True, True, True, True, False, True]]
+        return mix(states, *args, **kwargs)
+
+    monkeypatch.setattr(policy.vae, "encode", record_encode)
+    monkeypatch.setattr(policy.flow.mot, "forward", record_tokens)
+    loss, _ = policy.training_forward(batch)
+    loss.backward()
+    assert inputs == [(1, 3, 5, 64, 64), wrist_shape]
+    assert tokens[0] == {"O": (6, 4), "R": (4, 4), "A": (4, 5)}
+    assert policy.flow.rgb.patch_embedding.weight.grad is not None
+    assert policy.action_expert.head.weight.grad is not None
+    prediction = policy.predict_action_chunk(batch, return_normalized=True, return_world=True)
+    assert inputs[2:] == [(1, 3, 1, 64, 64), wrist_shape]
+    assert prediction["future_rgb"].shape == (1, 4, 3, 96, 64)
+    assert not prediction["future_rgb"][..., 64:, :].any()
+    assert not prediction["future_rgb_valid"][..., 64:, :].any()
+    assert prediction["actions"].shape == (1, 4, 79)
 
 
 def test_five_group_mask_and_padding():
@@ -155,7 +190,7 @@ def test_action_dataset_alignment_masks_normalization(tmp_path, monkeypatch, mod
     expected = torch.tensor([[v, v, v, 1., 0., 0., 0., v] * 2 for v in (58., 59.)])
     torch.testing.assert_close(decoded, expected)
     assert "Subtask" not in sample["condition_text"] and "home" not in sample["condition_text"]
-    assert "Control Mode: endpose_effector" in sample["condition_text"]
+    assert sample["condition_text"] == condition_text({"task_instruction": "knit"})
     early = ds[3]
     assert early["history_valid"][:, 0, 0, 0].tolist() == [False, False, False, True]
     # History timestamps come from the current episode only, never its future.
@@ -176,15 +211,6 @@ def test_future_3d_timestamp_is_independent_of_subtask_text(tmp_path, monkeypatc
     assert ds[38]["targets"]["goal_view_valid"].tolist() == [False]
     ds.include_3d_targets = False
     assert "goal_rgb_views" not in ds[8]["targets"]
-
-
-def test_prompt_hash_and_mode_validation():
-    a = action_prompt("move", "joint", "delta")
-    assert a.startswith("An egocentric video of an agent carrying out the following task.\nTask: move\n")
-    b = action_prompt("move", "joint", "abs")
-    assert text_embedding_path("cache", a) != text_embedding_path("cache", b)
-    with pytest.raises(ValueError, match="control/action"):
-        action_prompt("move", "eef", "delta")
 
 
 def test_required_stats_and_missing_actions(tmp_path, monkeypatch):
@@ -566,7 +592,7 @@ def test_stage2_prompt_precompute_matches_dataset(tmp_path, monkeypatch):
     from util_scripts.precompute_wsa1_5_text_embeddings import dataset_prompts
     for subtask in [False, True]:
         ds, _ = make_action_data(tmp_path, monkeypatch, use_subtask=subtask)
-        prompts = dataset_prompts(tmp_path, enable_action=True, action_mode="delta", use_subtask=subtask)
+        prompts = dataset_prompts(tmp_path, use_subtask=subtask)
         assert {s.text for s in ds.segments} <= set(prompts)
 
 

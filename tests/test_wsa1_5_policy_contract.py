@@ -59,7 +59,7 @@ def test_dataset_and_policy_configs_share_module_and_roundtrip(tmp_path):
     assert WSA1_5DatasetConfig.__module__ == WSA1_5Config.__module__
     cfg = TrainPipelineConfig(policy=small_config(), dataset=WSA1_5DatasetConfig(
         repo_id="nested/fixture", root="collection", view_keys=["rgb", "", ""],
-        frame_stride=2, future_frames=32, text_embedding_dir="meta/custom_text", motion_log_every=10000))
+        frame_stride=2, future_frames=32, text_embedding_dir="meta/custom_text"))
     path = tmp_path / "train_config.json"
     path.write_text(json.dumps(draccus.encode(cfg)), encoding="utf-8")
     with draccus.config_type("json"):

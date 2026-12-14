@@ -11,6 +11,8 @@
 > [!NOTE]
 > The InternVLA-A1 code has moved to the `InternVLA-A1` branch.
 
+WSA1.5 多视角中训练见 [中文启动与数据准备说明](README_WSA1_5_MIDTRAIN.md)。
+
 ## Highlights
 
 > **InternVLA-A1.5** unifies vision-language **understanding**, visual **foresight**, and **action** generation in one policy.

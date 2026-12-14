@@ -18,7 +18,7 @@ if [[ -n "${RESUME_CONFIG:-}" ]]; then
 else
     DATA_ROOT="${DATA_ROOT:-/inspire/hdd/global_user/zhangjianing-253108140206/dataset/RoboTwin-LeRobot-v30-eef}"
     INIT_CHECKPOINT_PATH="${INIT_CHECKPOINT_PATH:-null}"
-    DATASET_REPO_ID="${DATASET_REPO_ID:-}"
+    ENABLE_ACTION="${ENABLE_ACTION:-true}"
     WAN_MODEL_PATH="${WAN_MODEL_PATH:-/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/DATASET/model/Wan2.2-TI2V-5B}"
     # 只发现 Clean 数据集
     DATASET_REPO_ID="$(
@@ -44,13 +44,17 @@ else
     TRAIN_ARGS=(
         --policy.type=WSA_1_5
         --policy.push_to_hub=false
-        --policy.enable_action="${ENABLE_ACTION:-true}"
+        --policy.enable_action="$ENABLE_ACTION"
         --policy.init_checkpoint_path="$INIT_CHECKPOINT_PATH"
         --policy.wan_model_path="$WAN_MODEL_PATH"
         --policy.vae_path="${VAE_PATH:-$WAN_MODEL_PATH/Wan2.2_VAE.pth}"
         --policy.text_encoder_path="${TEXT_ENCODER_PATH:-$WAN_MODEL_PATH/models_t5_umt5-xxl-enc-bf16.pth}"
         --policy.tokenizer_path="${TOKENIZER_PATH:-$WAN_MODEL_PATH/google/umt5-xxl}"
         --policy.future_frames="${FUTURE_FRAMES:-8}"
+        --policy.rgb_view_mode=multi_view_condition
+        --policy.packed_wrist_encode_separately="${PACKED_WRIST_ENCODE_SEPARATELY:-true}"
+        --policy.rgb_height="${RGB_HEIGHT:-384}"
+        --policy.rgb_width="${RGB_WIDTH:-352}"
         --policy.enable_rgb="${ENABLE_RGB:-true}"
         --policy.enable_motion="${ENABLE_MOTION:-true}"
         --policy.enable_3d_queries="${ENABLE_3D_QUERIES:-true}"
@@ -59,9 +63,7 @@ else
         --policy.action_chunk_size="${ACTION_CHUNK_SIZE:-32}"
         --policy.action_frame_stride="${ACTION_FRAME_STRIDE:-1}"
         --policy.action_sampler_steps="${ACTION_SAMPLER_STEPS:-12}"
-        --policy.num_history_frame="${NUM_HISTORY_FRAME:-4}"
-        --policy.history_frame_stride="${HISTORY_FRAME_STRIDE:-4}"
-        --policy.sparse_frame_encoding="${SPARSE_FRAME_ENCODING:-joint}"
+        --policy.num_history_frame=0
         --policy.action_mode="${ACTION_MODE:-abs}"
         --policy.rgb_finetune_mode="${RGB_FINETUNE_MODE:-full}"
         --policy.lambda_rgb="${LAMBDA_RGB:-1}"
@@ -88,12 +90,11 @@ else
         --dataset.future_frames="${FUTURE_FRAMES:-8}"
         --dataset.frame_stride="${FRAME_STRIDE:-4}"
         --dataset.rgb_height="${RGB_HEIGHT:-384}"
-        --dataset.rgb_width="${RGB_WIDTH:-320}"
+        --dataset.rgb_width="${RGB_WIDTH:-352}"
         --dataset.motion_height="${MOTION_HEIGHT:-192}"
         --dataset.motion_width="${MOTION_WIDTH:-160}"
         --dataset.video_backend="${VIDEO_BACKEND:-pyav}"
-        --dataset.action_mode="${ACTION_MODE:-abs}"
-        --dataset.use_external_stats="${USE_EXTERNAL_STATS:-true}"
+        --dataset.use_external_stats="${USE_EXTERNAL_STATS:-$ENABLE_ACTION}"
         --dataset.use_subtask="${USE_SUBTASK:-false}"
         --dataset.image_augment="${IMAGE_AUGMENT:-false}"
         --dataset.object_paste="${OBJECT_PASTE:-false}"

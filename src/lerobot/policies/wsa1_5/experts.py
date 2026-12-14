@@ -113,12 +113,13 @@ class WorldFlow(nn.Module):
         super().__init__()
         self.layout = TemporalLayout(future_frames=future_frames)
         self.rgb, self.motion = rgb, motion
+        self.packed_rgb = False
         self.mot = CausalMoT(backend=backend, gradient_checkpointing=gradient_checkpointing)
         self.scheduler = WanContinuousFlowMatchScheduler(shift=shift)
 
     def prepare_states(self, observed_latent, text, text_valid, rgb_latent=None, motion_latent=None,
                        rgb_t=None, motion_t=None, observed_valid=None, rgb_valid=None, motion_valid=None,
-                       history_latent=None, history_valid=None):
+                       history_latent=None, history_valid=None, rgb_context=None):
         require_bool(text_valid, "Text validity")
         if text_valid.shape != text.shape[:2]:
             raise ValueError("Text validity must match the context exactly")
@@ -133,7 +134,8 @@ class WorldFlow(nn.Module):
                 raise ValueError("History requires [B,C,T,H,W] latents and explicit validity")
             history_count = history_latent.shape[2] - 1
             observation_latents, observation_valid = history_latent, history_valid
-        observed_pre = self.rgb.pre_dit(observation_latents, zero_t, text, text_valid,
+        rgb_text, rgb_text_valid = (text, text_valid) if rgb_context is None else rgb_context
+        observed_pre = self.rgb.pre_dit(observation_latents, zero_t, rgb_text, rgb_text_valid,
                                          fuse_vae_embedding_in_latents=True)
         obs_n = observed_pre["meta"]["tokens_per_frame"]
         observation = state_from_pre(observed_pre, token_validity(observation_valid, observed_pre["meta"]["grid_size"]))
@@ -141,15 +143,17 @@ class WorldFlow(nn.Module):
         if rgb_latent is not None:
             if rgb_latent.ndim != 5 or rgb_latent.shape[2] != self.layout.latent_frames or rgb_t is None:
                 raise ValueError(f"RGB flow requires {self.layout.latent_frames} latent timepoints and a timestep")
-            rgb_latent = torch.cat([observed_latent, rgb_latent[:, :, 1:]], 2)
-            pre = self.rgb.pre_dit(rgb_latent, rgb_t, text, text_valid, fuse_vae_embedding_in_latents=True,
+            initial = observed_latent[..., :rgb_latent.shape[-2], :] if self.packed_rgb else observed_latent
+            rgb_latent = torch.cat([initial, rgb_latent[:, :, 1:]], 2)
+            pre = self.rgb.pre_dit(rgb_latent, rgb_t, rgb_text, rgb_text_valid, fuse_vae_embedding_in_latents=True,
                                    temporal_rope_positions=range(history_count, history_count + rgb_latent.shape[2]))
             valid = (torch.ones(b, 1, *rgb_latent.shape[2:], dtype=torch.bool, device=rgb_latent.device)
                      if rgb_valid is None else rgb_valid)
             rgb_state = state_from_pre(pre, token_validity(valid, pre["meta"]["grid_size"]))
-            states["R"] = replace(rgb_state, tokens=rgb_state.tokens[:, obs_n:],
-                                  modulation=rgb_state.modulation[:, obs_n:], valid=rgb_state.valid[:, obs_n:],
-                                  freqs=rgb_state.freqs[obs_n:])
+            prefix = pre["meta"]["tokens_per_frame"]
+            states["R"] = replace(rgb_state, tokens=rgb_state.tokens[:, prefix:],
+                                  modulation=rgb_state.modulation[:, prefix:], valid=rgb_state.valid[:, prefix:],
+                                  freqs=rgb_state.freqs[prefix:])
             experts["R"], pre_states["R"] = self.rgb, pre
         if motion_latent is not None:
             if (self.motion is None or motion_t is None or motion_latent.ndim != 5
@@ -195,7 +199,8 @@ class WorldFlow(nn.Module):
             timer.mark("mot_s")
         result = {}
         if "R" in pre:
-            full = torch.cat([tokens["O"][:, -obs_n:], tokens["R"]], 1)
+            prefix = pre["R"]["meta"]["tokens_per_frame"]
+            full = torch.cat([tokens["O"][:, -obs_n:][:, :prefix], tokens["R"]], 1)
             result["rgb"] = self.rgb.post_dit(full, pre["R"])
         if "M" in pre:
             # Restore the codec layout only after all attention has finished.
@@ -253,6 +258,7 @@ class WorldFlow(nn.Module):
 
     def sample_latents(self, observed_latent, text, text_valid, *, rgb_shape=None, motion_shape=None,
                        motion_placeholder=None, seed=0, steps=20, observed_valid=None,
+                       rgb_context=None,
                        future_3d=None, goal_view_valid=None, return_features=False,
                        action_expert=None, action_dims_valid=None, history_latent=None, history_valid=None):
         """Joint denoising; optional 3D features come from the last mixed forward.
@@ -274,8 +280,12 @@ class WorldFlow(nn.Module):
             raise ValueError("Motion placeholder must match the sampler t0 shape exactly")
         if motion_placeholder is not None:
             require_finite(motion_placeholder, "Motion placeholder")
-        rgb_flags = (observed_valid.expand(-1, -1, self.layout.latent_frames, -1, -1)
-                     if rgb is not None and observed_valid is not None else None)
+        initial, initial_valid = observed_latent, observed_valid
+        if self.packed_rgb and rgb is not None:
+            initial = observed_latent[..., :rgb.shape[-2], :]
+            initial_valid = observed_valid[..., :rgb.shape[-2], :] if observed_valid is not None else None
+        rgb_flags = (initial_valid.expand(-1, -1, self.layout.latent_frames, -1, -1)
+                     if rgb is not None and initial_valid is not None else None)
         if rgb_flags is not None:
             rgb = rgb.masked_fill(~rgb_flags, 0)
         times, deltas = self.scheduler.build_inference_schedule(steps, observed_latent.device, observed_latent.dtype)
@@ -296,12 +306,13 @@ class WorldFlow(nn.Module):
         for index, (time, delta) in enumerate(zip(times, deltas, strict=True)):
             t = time.expand(observed_latent.shape[0])
             if rgb is not None:
-                rgb = torch.cat([observed_latent, rgb[:, :, 1:]], 2)
+                rgb = torch.cat([initial, rgb[:, :, 1:]], 2)
             if motion is not None:
                 motion = torch.cat([motion_placeholder, motion[:, :, 1:]], 2)
             velocity = self.velocity(observed_latent, text, text_valid, rgb, motion,
                                      t if rgb is not None else None, t if motion is not None else None,
                                      observed_valid=observed_valid, rgb_valid=rgb_flags,
+                                     rgb_context=rgb_context,
                                      future_3d=future_3d, goal_view_valid=goal_view_valid,
                                      history_latent=history_latent, history_valid=history_valid,
                                      action_expert=action_expert, action_latent=action,
@@ -319,7 +330,7 @@ class WorldFlow(nn.Module):
                 if action_dims_valid is not None:
                     action = action.masked_fill(~action_dims_valid, 0)
         if rgb is not None:
-            rgb = torch.cat([observed_latent, rgb[:, :, 1:]], 2)
+            rgb = torch.cat([initial, rgb[:, :, 1:]], 2)
         if motion is not None:
             motion = torch.cat([motion_placeholder, motion[:, :, 1:]], 2)
         if action is not None:

@@ -15,7 +15,10 @@ from .attention import attention_visibility
 from .configuration_wsa1_5 import WSA1_5Config
 from .experts import ActionExpert, FrozenWanVAE, RGBVideoExpert, MotionDiTExpert, WorldFlow, wan_config
 from .future_3d import Future3DExpert, geometric_feature_loss
-from .initialization import configure_rgb, initialize_action_from_rgb, interpolate_wan_state, load_report, read_checkpoint, load_action_initialization, load_world_policy
+from .initialization import (
+    configure_rgb, initialize_action_from_rgb, interpolate_wan_state, load_action_expert_weights,
+    load_action_initialization, load_report, load_world_policy, read_checkpoint, read_openhuman_video_weights,
+)
 from .teacher import OmegaTeacher
 from .text_embeddings import encode_text, validate_text_embedding
 from .utils.temporal import ObservationHistory, TemporalLayout
@@ -57,6 +60,7 @@ class WSA1_5_Policy(PreTrainedPolicy):
         if self.flow.layout != self.layout:
             raise ValueError("WorldFlow temporal layout must match policy.future_frames")
         self.flow.mot.visible = attention_visibility(config.attention_mask)
+        self.flow.packed_rgb = config.rgb_view_mode == "multi_view_condition"
         self.future_3d = components.future_3d if config.enable_3d_queries else None
         if config.enable_3d_queries and self.future_3d is None:
             raise ValueError("enable_3d_queries requires a Future3DExpert")
@@ -80,6 +84,9 @@ class WSA1_5_Policy(PreTrainedPolicy):
                 restored_action = load_action_initialization(self, config.init_checkpoint_path)
             else:
                 load_world_policy(self, config.init_checkpoint_path)
+        if initialize_pretrained and config.action_init_checkpoint_path:
+            load_action_expert_weights(self, config.action_init_checkpoint_path)
+            restored_action = True
         if initialize_pretrained and self.action_expert is not None and not restored_action:
             # Transfer only after loading Stage-1, so Action inherits its trained RGB backbone.
             initialize_action_from_rgb(self.action_expert, self.flow.rgb.state_dict())
@@ -124,7 +131,8 @@ class WSA1_5_Policy(PreTrainedPolicy):
     def _build_components(self, initialize):
         cfg = self.config
         if initialize:
-            paths = ["wan_model_path", "vae_path"]
+            video_asset = "openhuman_video_checkpoint" if cfg.openhuman_video_checkpoint else "wan_model_path"
+            paths = [video_asset, "vae_path"]
             if cfg.load_text_encoder:
                 paths += ["text_encoder_path", "tokenizer_path"]
             for name in paths:
@@ -154,8 +162,13 @@ class WSA1_5_Policy(PreTrainedPolicy):
         # converting the learned weights must not quantize these constants early.
         vae = WanVideoVAE38().to(dtype=self.model_dtype)
         if initialize:
-            state = wan_video_dit_state_dict_converter(read_checkpoint(cfg.wan_model_path))
-            load_report(rgb, state, name="RGB Wan DiT", strict=True)
+            if cfg.openhuman_video_checkpoint:
+                state = read_openhuman_video_weights(cfg.openhuman_video_checkpoint)
+                name = f"OpenHuman-WAM RGB Wan DiT ({cfg.openhuman_video_checkpoint})"
+            else:
+                state = wan_video_dit_state_dict_converter(read_checkpoint(cfg.wan_model_path))
+                name = "RGB Wan DiT"
+            load_report(rgb, state, name=name, strict=True)
             if motion is not None and cfg.motion_initialization == "wan_width_interpolation":
                 converted, _ = interpolate_wan_state(state, motion.state_dict())
                 load_report(motion, converted, name="Motion Wan DiT", strict=True)
@@ -295,6 +308,7 @@ class WSA1_5_Policy(PreTrainedPolicy):
                 observed, context, valid, spatial, pixels = self.encode_observation(
                     batch["observed_rgb"], batch["condition_text"], batch["observed_valid"],
                     text_embedding=batch.get("text_embedding"), text_valid=batch.get("text_valid"))
+                rgb_context = (context, valid) if self.flow.packed_rgb else None
                 context, valid = self._append_proprio_to_context(context, valid, batch["state"], batch.get("state_valid"))
                 history = self.encode_history(batch)
                 rgb_shape, motion_shape = self._shapes(observed.shape[0])
@@ -302,6 +316,7 @@ class WSA1_5_Policy(PreTrainedPolicy):
                     observed, context, valid, rgb_shape=rgb_shape, motion_shape=motion_shape,
                     motion_placeholder=self._placeholder(observed.shape[0], observed.device) if motion_shape else None,
                     seed=seed, steps=self.config.action_sampler_steps, observed_valid=spatial,
+                    rgb_context=rgb_context,
                     future_3d=self.future_3d, goal_view_valid=self.observed_goal_validity(pixels),
                     action_expert=self.action_expert, action_dims_valid=codec.action_dims_valid if codec is not None else None,
                     return_features=return_world, **history)
@@ -316,12 +331,12 @@ class WSA1_5_Policy(PreTrainedPolicy):
                 world = {"actions": result, "goal_3d_layer_features": features,
                          "goal_3d_features": features.get(self.config.teacher_layers[-1]), "goal_3d_valid": goal_valid}
                 for name, latent in [("rgb", rgb), ("motion", motion)]:
-                    decoded = None if latent is None else self.layout.future_from_decoded(self.vae.decode(latent))
+                    decoded = None if latent is None else self._decode_future(name, latent)
                     if decoded is not None:
                         require_finite(decoded, f"Decoded {name}")
                         decoded = (decoded.clamp(-1, 1) + 1) / 2
                     world[f"future_{name}"] = decoded
-                world["future_rgb_valid"] = (pixels & (rgb is not None))[:, None].expand(
+                world["future_rgb_valid"] = (self._future_rgb_validity(pixels) & (rgb is not None))[:, None].expand(
                     -1, self.config.future_frames, -1, -1, -1)
                 if world["future_rgb"] is not None:
                     world["future_rgb"] = world["future_rgb"].masked_fill(~world["future_rgb_valid"], 0)
@@ -391,6 +406,17 @@ class WSA1_5_Policy(PreTrainedPolicy):
         self._validate_encoded_latent(latent, video)
         return latent
 
+    def _rgb_video(self, video):
+        if self.flow.packed_rgb:
+            return video[..., :video.shape[-2] * 2 // 3, :]
+        return video
+
+    def _decode_future(self, name, latent):
+        video = self.layout.future_from_decoded(self.vae.decode(latent))
+        if name == "rgb" and self.flow.packed_rgb:
+            video = F.pad(video, (0, 0, 0, self.config.rgb_height - video.shape[-2]), value=-1)
+        return video
+
     def _validate_encoded_latent(self, latent, video):
         expected = (video.shape[0], self.config.latent_channels, (video.shape[2] - 1) // 4 + 1,
                     video.shape[3] // 16, video.shape[4] // 16)
@@ -412,10 +438,20 @@ class WSA1_5_Policy(PreTrainedPolicy):
             raise ValueError("Observed pixel mask shape mismatch")
         if not pixel_valid.flatten(1).any(1).all():
             raise ValueError("Every sample must contain at least one valid observed RGB view")
+        frame = observed[:, :, None]
+        head = self._rgb_video(frame)
         if latent is None:
-            latent = self._encode_video(observed[:, :, None])
+            latent = self._encode_video(head)
         else:
-            self._validate_encoded_latent(latent, observed[:, :, None])
+            self._validate_encoded_latent(latent, head)
+        if self.flow.packed_rgb:
+            wrists = frame[..., head.shape[-2]:, :]
+            if self.config.packed_wrist_encode_separately:
+                wrist_batch = torch.cat(wrists.chunk(2, dim=-1), dim=0)
+                wrists_latent = torch.cat(self._encode_video(wrist_batch).chunk(2, dim=0), dim=-1)
+            else:
+                wrists_latent = self._encode_video(wrists)
+            latent = torch.cat((latent, wrists_latent), dim=-2)
         if text_embedding is None and text_valid is None:
             context, context_valid = self._encode_text(text)
         else:
@@ -443,8 +479,9 @@ class WSA1_5_Policy(PreTrainedPolicy):
 
     def _shapes(self, batch_size):
         cfg = self.config
+        rgb_height = cfg.rgb_height * 2 // 3 if self.flow.packed_rgb else cfg.rgb_height
         rgb = (batch_size, cfg.latent_channels, self.layout.latent_frames,
-               cfg.rgb_height // 16, cfg.rgb_width // 16) if cfg.enable_rgb else None
+               rgb_height // 16, cfg.rgb_width // 16) if cfg.enable_rgb else None
         motion = (batch_size, cfg.latent_channels, self.layout.latent_frames,
                   cfg.motion_height // 16, cfg.motion_width // 16) if cfg.enable_motion else None
         return rgb, motion
@@ -463,20 +500,27 @@ class WSA1_5_Policy(PreTrainedPolicy):
                                        seed=seed, steps=steps, observed_valid=observed_valid,
                                        future_3d=future_3d, goal_view_valid=view_valid, return_features=return_features)
 
-    @staticmethod
-    def observed_goal_validity(pixel_valid):
-        height = pixel_valid.shape[-2]
-        return pixel_valid[:, :, :height * 2 // 3].flatten(1).any(dim=1, keepdim=True)
+    def _future_rgb_validity(self, valid):
+        if valid is None or self.config.rgb_view_mode != "multi_view_condition":
+            return valid
+        valid = valid.clone()
+        valid[..., valid.shape[-2] * 2 // 3:, :] = False
+        return valid
+
+    def observed_goal_validity(self, pixel_valid):
+        if self.config.rgb_view_mode != "single_view":
+            pixel_valid = pixel_valid[..., :pixel_valid.shape[-2] * 2 // 3, :]
+        return pixel_valid.flatten(1).any(dim=1, keepdim=True)
 
     def prepare_training_targets(self, batch):
         target = batch["targets"]
         observed = batch["observed_rgb"]
         clean, masks = {}, {}
         if self.config.enable_rgb:
-            video = self.layout.assemble_rgb(observed, target["future_rgb"])
+            video = self.layout.assemble_rgb(self._rgb_video(observed), self._rgb_video(target["future_rgb"]))
             clean["rgb"] = self._encode_video(video)
-            self.layout.check_latents(clean["rgb"], self.config.rgb_height, self.config.rgb_width)
-            future_valid = self.layout.latent_validity(target["rgb_valid"], clean["rgb"].shape[-2:])
+            self.layout.check_latents(clean["rgb"], *video.shape[-2:])
+            future_valid = self.layout.latent_validity(self._rgb_video(target["rgb_valid"]), clean["rgb"].shape[-2:])
             masks["rgb"] = torch.cat([torch.ones_like(future_valid[:, :, :1]), future_valid], 2)
         if self.config.enable_motion:
             video = self.layout.prepend_motion_placeholder(target["future_motion"])
@@ -520,6 +564,7 @@ class WSA1_5_Policy(PreTrainedPolicy):
         observed, context, context_valid, observed_valid, pixel_valid = self.encode_observation(
             batch["observed_rgb"], batch["condition_text"], batch["observed_valid"], latent=observed_latent,
             text_embedding=batch.get("text_embedding"), text_valid=batch.get("text_valid"))
+        rgb_context = (context, context_valid) if self.flow.packed_rgb else None
         if self.config.enable_action:
             context, context_valid = self._append_proprio_to_context(
                 context, context_valid, batch["state"], batch["state_valid"])
@@ -531,7 +576,7 @@ class WSA1_5_Policy(PreTrainedPolicy):
                    "action": self.config.lambda_action}
         states, velocities, timesteps = {}, {}, {}
         for name, value in clean.items():
-            condition = observed if name == "rgb" else self._placeholder(observed.shape[0], observed.device)
+            condition = self._rgb_video(observed) if name == "rgb" else self._placeholder(observed.shape[0], observed.device)
             states[name], velocities[name], timesteps[name] = self.flow.training_state(value, condition)
         action_args = {}
         if self.config.enable_action:
@@ -547,7 +592,7 @@ class WSA1_5_Policy(PreTrainedPolicy):
                                action_valid=mask.any(-1))
         prediction = self.flow.velocity(observed, context, context_valid, states.get("rgb"), states.get("motion"),
                                         timesteps.get("rgb"), timesteps.get("motion"), observed_valid=observed_valid,
-                                        rgb_valid=masks.get("rgb"), motion_valid=masks.get("motion"),
+                                        rgb_valid=masks.get("rgb"), motion_valid=masks.get("motion"), rgb_context=rgb_context,
                                         future_3d=self.future_3d,
                                         goal_view_valid=self.observed_goal_validity(pixel_valid), timer=timer,
                                         project_3d=self.config.use_3d_supervision,
@@ -596,11 +641,11 @@ class WSA1_5_Policy(PreTrainedPolicy):
         features = {key: value.masked_fill(~goal_valid[..., None], 0) for key, value in features.items()}
         result = {"goal_3d_features": features[self.config.teacher_layers[-1]] if features else None,
                   "goal_3d_layer_features": features, "goal_3d_valid": goal_valid,
-                  "future_rgb_valid": (pixel_valid & (generated_rgb is not None))[:, None].expand(
+                  "future_rgb_valid": (self._future_rgb_validity(pixel_valid) & (generated_rgb is not None))[:, None].expand(
                       -1, self.layout.future_frames, -1, -1, -1)}
         for name, latent in [("rgb", generated_rgb), ("motion", generated_motion)]:
             if latent is not None:
-                decoded = self.layout.future_from_decoded(self.vae.decode(latent))
+                decoded = self._decode_future(name, latent)
                 if not torch.isfinite(decoded).all():
                     raise FloatingPointError(f"Non-finite decoded future {name}")
                 result[f"future_{name}"] = (decoded.clamp(-1, 1) + 1) / 2
