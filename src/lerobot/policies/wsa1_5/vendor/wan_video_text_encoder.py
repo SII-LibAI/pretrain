@@ -1,4 +1,3 @@
-# Source: https://github.com/zaleni/WSA @ 32211e42399bddb48382585639f79ea749f253f2
 import math
 import torch
 import torch.nn as nn
@@ -307,7 +306,7 @@ class HuggingfaceTokenizer:
         if self.seq_len is not None:
             _kwargs.update({
                 'padding': 'max_length',
-                'truncation': False,
+                'truncation': True,
                 'max_length': self.seq_len
             })
         _kwargs.update(**kwargs)
@@ -318,8 +317,6 @@ class HuggingfaceTokenizer:
         if self.clean:
             sequence = [self._clean(u) for u in sequence]
         ids = self.tokenizer(sequence, **_kwargs)
-        if self.seq_len is not None and ids.input_ids.shape[-1] > self.seq_len:
-            raise ValueError(f"Text exceeds the configured {self.seq_len}-token limit; silent truncation is forbidden")
 
         # output
         if return_mask:

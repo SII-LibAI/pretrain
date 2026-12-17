@@ -34,7 +34,9 @@ def to_percent(val, n=None, m=None):
     return percent_str
 
 def dict_to_csv(data, output_file="results_a1.csv"):
-    with open(output_file, "w", newline="") as f:
+    os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
+
+    with open(output_file, "a", newline="") as f:
         writer = csv.writer(f)
 
         header = ["names"]
@@ -128,7 +130,6 @@ def main():
                 exp_results[ckpt_name][task_config].append(result)
 
         dict_to_csv(exp_results, os.path.join(root_output, args.csv_name))
-
 
 if __name__ == "__main__":
     main()

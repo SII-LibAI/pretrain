@@ -8,7 +8,7 @@ import tempfile
 """
 run:
 WAN_MODEL_PATH=/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/DATASET/model/Wan2.2-TI2V-5B
-DATA_ROOT=/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/data/RoboTwin
+DATA_ROOT=/inspire/hdd/global_user/zhangjianing-253108140206/dataset/RoboTwin-LeRobot-v30-eef
 cd /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8 \
 torchrun --standalone --nnodes=1 --nproc_per_node=8 \
@@ -28,7 +28,7 @@ import torch
 from safetensors import safe_open
 
 files = list(Path(sys.argv[1]).glob(
-    "**/meta/wsa1_5_text_embeddings/*.safetensors"
+    "**/meta/wsa15-eef72-delta/*.safetensors"
 ))
 if not files:
     raise SystemExit("没有找到文本 embedding 缓存")
@@ -70,14 +70,14 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 import torch
 from safetensors.torch import save_file
 
-from lerobot.datasets.utils import load_episodes
+from lerobot.datasets.utils import load_episodes, load_json
 from lerobot.policies.wsa1_5.dataset_wsa1_5 import (
-    condition_text, episode_task_texts, load_sidecar_annotations, resolve_subtask_annotation,
+    condition_text, episode_task_texts, load_sidecar_annotations, resolve_subtask_annotation, robot_prompt_suffixes,
 )
 from lerobot.policies.wsa1_5.text_embeddings import PROMPT_VERSION, TextEmbeddingCache, encode_text, text_embedding_path
 
 
-def dataset_prompts(root, sidecar_file="meta/sidecar.json", *, use_subtask=False):
+def dataset_prompts(root, sidecar_file="meta/sidecar.json", *, use_subtask=False, action_mode="none", embodiments=()):
     root = Path(root)
     path = root / sidecar_file
     annotations = load_sidecar_annotations(path)
@@ -98,7 +98,9 @@ def dataset_prompts(root, sidecar_file="meta/sidecar.json", *, use_subtask=False
         for subtask in subtasks or []:
             if isinstance(subtask, dict) and all(subtask.get(key) is not None for key in subtask_fields):
                 prompts.add(condition_text(resolve_subtask_annotation(row, metadata), subtask))
-    return sorted(prompts)
+    robot_type = load_json(root / "meta/info.json").get("robot_type")
+    suffixes = robot_prompt_suffixes(root, robot_type, action_mode, embodiments)
+    return sorted(prompt + suffix for suffix in suffixes for prompt in prompts)
 
 
 def pending_prompts(directory, prompts, max_length, text_dim):
@@ -115,13 +117,14 @@ def pending_prompts(directory, prompts, max_length, text_dim):
 @torch.no_grad()
 def precompute_dataset(root, encoder, tokenizer, device, *, max_length=128, text_dim=4096,
                        sidecar_file="meta/sidecar.json", embedding_dir="meta/wsa1_5_text_embeddings", batch_size=8,
-                       use_subtask=False, prompts=None):
+                       use_subtask=False, action_mode="none", embodiments=(), prompts=None):
     if type(batch_size) is not int or batch_size <= 0:
         raise ValueError("Text encoding batch_size must be a positive integer")
     directory = Path(root) / embedding_dir
     directory.mkdir(parents=True, exist_ok=True)
     if prompts is None:
-        prompts = dataset_prompts(root, sidecar_file, use_subtask=use_subtask)
+        prompts = dataset_prompts(root, sidecar_file, use_subtask=use_subtask,
+                                  action_mode=action_mode, embodiments=embodiments)
     total = len(prompts)
     prompts = pending_prompts(directory, prompts, max_length, text_dim)
     for offset in range(0, len(prompts), batch_size):
@@ -158,6 +161,9 @@ def main():
     parser.add_argument("--batch-size", type=int, default=8, help="每批编码的文本数量")
     parser.add_argument("--sidecar-file", default="meta/sidecar.json")
     parser.add_argument("--embedding-dir", default="meta/wsa1_5_text_embeddings")
+    parser.add_argument("--action-mode", choices=("none", "abs", "delta"), default="none",
+                        help="与训练动作模式一致，纯视频训练使用 none")
+    parser.add_argument("--embodiments", nargs="+", help="重定向本体，与训练 dataset.embodiments 一致")
     parser.add_argument("--use-subtask", action=argparse.BooleanOptionalAction, default=False,
                         help="Include actual Subtask/Hand/Scene text in Stage-1 or Action prompts; match dataset.use_subtask")
     args = parser.parse_args()
@@ -191,7 +197,8 @@ def main():
     roots = sorted({(args.data_root / repo).resolve() for repo in repos})
     work, offset, skipped = [], 0, 0
     for root in roots:
-        prompts = dataset_prompts(root, args.sidecar_file, use_subtask=args.use_subtask)
+        prompts = dataset_prompts(root, args.sidecar_file, use_subtask=args.use_subtask,
+                                  action_mode=args.action_mode, embodiments=args.embodiments or ())
         assigned = [text for index, text in enumerate(prompts, start=offset) if index % world_size == rank]
         offset += len(prompts)
         pending = pending_prompts(root / args.embedding_dir, assigned, args.max_text_length, 4096)

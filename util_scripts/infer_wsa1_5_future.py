@@ -30,7 +30,7 @@ def load_observation(args, config):
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     from lerobot.datasets.utils import load_episodes
     from lerobot.policies.wsa1_5.configuration_wsa1_5 import WSA1_5DatasetConfig
-    from lerobot.policies.wsa1_5.dataset_wsa1_5 import WSA1_5Dataset, compose_rgb_views
+    from lerobot.policies.wsa1_5.dataset_wsa1_5 import WSA1_5Dataset, compose_rgb_views, robot_prompt_suffixes
 
     training_path = args.checkpoint / "train_config.json"
     if not training_path.is_file():
@@ -100,7 +100,10 @@ def load_observation(args, config):
     from lerobot.policies.wsa1_5.teacher import preprocess_omega_views
 
     reference = (dataset, index, preprocess_omega_views([views[0][0]])[None])
-    return canvas * 2 - 1, valid, segment.text, source, root / data.text_embedding_dir, reference
+    action_mode = config.action_mode if config.enable_action else "none"
+    suffix = robot_prompt_suffixes(root, base.meta.robot_type, action_mode, data.embodiments)[0]
+    prompt = segment.text + suffix
+    return canvas * 2 - 1, valid, prompt, source, root / data.text_embedding_dir, reference
 
 
 def load_action_condition(reference, config):

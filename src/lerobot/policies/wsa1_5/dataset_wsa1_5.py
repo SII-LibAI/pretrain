@@ -21,7 +21,12 @@ from torch.utils.data._utils.collate import default_collate
 
 from lerobot.dataset_schemas import get_registry, get_schema
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.datasets.retarget_actions import HEAD_EEF_MASK, RetargetActionSource, action_offsets, retarget_idle_bounds
+from lerobot.datasets.retarget_actions import (
+    HEAD_EEF_MASK, RetargetActionSource, action_offsets, retarget_body_names, retarget_idle_bounds,
+)
+from lerobot.datasets.synthetic_embodiment import (
+    HUMAN_EEF_EMBODIMENT, SyntheticActionTable, embodiment_schema_prefix, load_embodiment_schemas,
+)
 from lerobot.transforms.core import NormalizeTransformFn
 
 from .action_geometry import action_stats_metadata, eef_from_xyzw, eef_to_xyzw, transform_action
@@ -158,6 +163,35 @@ def control_mode(schema):
     if schema.action_mode not in modes:
         raise ValueError(f"Unsupported control mode {schema.action_mode!r} for schema {schema.robot_type}")
     return modes[schema.action_mode]
+
+
+def robot_prompt_suffix(schema, action_mode, *, with_eef=False):
+    embodiment = schema.embodiment_name or schema.robot_type
+    if schema.unified_action_mode:
+        schema = replace(schema, action_mode=schema.unified_action_mode)
+    control = "joint_and_endpose_effector" if with_eef else control_mode(schema)
+    return f"\nRobot Embodiment: {embodiment}\nControl Mode: {control}\nAction Mode: {action_mode}"
+
+
+def world_prompt_suffix(robot_type):
+    return f"\nRobot Embodiment: {robot_type or 'unknown'}\nControl Mode: none\nAction Mode: none"
+
+
+def robot_prompt_suffixes(root, robot_type, action_mode, embodiments=()):
+    if action_mode == "none":
+        return [world_prompt_suffix(robot_type)]
+    annotation = Path(root) / "meta/annotations/action.parquet"
+    if not annotation.is_file():
+        return [robot_prompt_suffix(get_schema(robot_type), action_mode)]
+    table = SyntheticActionTable.from_parquet(annotation)
+    prefix = embodiment_schema_prefix(robot_type)
+    names = retarget_body_names(table, prefix, embodiments, "unified72")
+    schemas = load_embodiment_schemas([table.specs[table.names.index(name)] for name in names], prefix)
+    return list(dict.fromkeys(
+        robot_prompt_suffix(schema.for_action_space("unified72"), action_mode,
+                            with_eef=HUMAN_EEF_EMBODIMENT in table.names)
+        for schema in schemas
+    ))
 
 
 def _reorder(value, spec, dim):
@@ -342,6 +376,17 @@ class WSA1_5Dataset(Dataset):
                 self.retarget_codecs = {body: self._retarget_codec(body) for body in self.retarget_source.active_bodies}
             else:
                 self.action_codec = ActionCodec(base.meta, action_config)
+        self.robot_suffixes = {}
+        if self.retarget_source is not None:
+            self.robot_suffixes = {
+                body: robot_prompt_suffix(codec.schema, action_config.action_mode,
+                                          with_eef=self.retarget_source.with_eef[body])
+                for body, codec in self.retarget_codecs.items()
+            }
+        elif self.action_codec is not None:
+            self.robot_suffixes[None] = robot_prompt_suffix(self.action_codec.schema, action_config.action_mode)
+        else:
+            self.robot_suffixes[None] = world_prompt_suffix(base.meta.robot_type)
         if type(include_3d_targets) is not bool:
             raise TypeError("include_3d_targets must be boolean")
         self.include_3d_targets = include_3d_targets
@@ -454,7 +499,12 @@ class WSA1_5Dataset(Dataset):
         self.text_embeddings = None
         if text_embedding_shape is not None:
             self.text_embeddings = TextEmbeddingCache(self.root / config.text_embedding_dir, *text_embedding_shape)
-            self.text_embeddings.require(self.segments[index].text for index in np.unique(self.segment_for_sample))
+            suffixes = tuple(dict.fromkeys(self.robot_suffixes.values()))
+            self.text_embeddings.require(
+                self.segments[index].text + suffix
+                for index in np.unique(self.segment_for_sample)
+                for suffix in suffixes
+            )
         self.delta_indices = {config.motion_key: [i * config.frame_stride for i in range(1, config.future_frames + 1)]}
         logging.info("[WSA data] repo=%s samples=%d views=%s sidecar_sha256=%s",
                      self.repo_id, len(self), self.view_keys, self.sidecar_digest)
@@ -640,7 +690,8 @@ class WSA1_5Dataset(Dataset):
                 "goal_rgb_views": [views[0][window_length - 1].clone()],
                 "goal_view_valid": view_valid[0][window_length - 1:window_length] & valid_time[-1],
             })
-        condition = build_inference_condition(normalized[0], segment.text, observed_valid=pixels_valid[0])
+        text = segment.text + self.robot_suffixes.get(None, "")
+        condition = build_inference_condition(normalized[0], text, observed_valid=pixels_valid[0])
         if self.action_config is not None:
             if history_count:
                 history_canvas, history_pixels = compose_rgb_views(
@@ -651,7 +702,7 @@ class WSA1_5Dataset(Dataset):
                 condition["history_valid"] = history_pixels & history_valid[:-1, None, None, None]
             condition.update(self._action_sample(idx, segment, targets))
         if self.text_embeddings is not None:
-            condition["text_embedding"], condition["text_valid"] = self.text_embeddings.get(segment.text)
+            condition["text_embedding"], condition["text_valid"] = self.text_embeddings.get(condition["condition_text"])
         return {
             **condition,
             "targets": targets, "sample_id": f"{self.repo_id}:{segment.episode}:{int(self.frame_indices[idx])}",
@@ -704,6 +755,7 @@ class WSA1_5Dataset(Dataset):
                 if not head_valid[0]:
                     encoded["state"][head_slots] = 0
             targets.update(action=action, action_valid_mask=mask)
+            encoded["condition_text"] = segment.text + self.robot_suffixes[body]
             return encoded
         entry = self.meta.episodes[segment.episode]
         requested = idx + action_offsets(cfg.action_chunk_size, cfg.action_frame_stride)

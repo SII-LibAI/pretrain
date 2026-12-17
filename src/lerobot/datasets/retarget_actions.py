@@ -138,6 +138,19 @@ def retarget_idle_bounds(root, path, threshold, *, rotation_threshold=DEFAULT_ID
     return crops
 
 
+def retarget_body_names(table, prefix, embodiments, action_space):
+    available = table.names
+    selected = [name.removeprefix(prefix) for name in embodiments] if embodiments else [
+        name for name in available if action_space == "legacy" or name != HUMAN_EEF_EMBODIMENT]
+    selected = [name if name in available else dexterous_body_alias(name) for name in selected]
+    if action_space == "unified72" and HUMAN_EEF_EMBODIMENT in selected:
+        raise ValueError("human_eef supplies the selected IK embodiment's EEF; select IK embodiment names")
+    names = tuple(name for name in selected if name in available)
+    if not names or len(set(names)) != len(names) or len(names) > 63:
+        raise ValueError(f"Require 1..63 distinct available embodiments in {table.path}: {selected}")
+    return names
+
+
 class RetargetActionSource:
     """Read one embodiment plus its shared robot EEF, preserving source frame indices."""
     def __init__(self, root, chunk_size, *, stride=1, embodiments=None, action_space="unified72",
@@ -165,14 +178,7 @@ class RetargetActionSource:
         available = self.table.names
         prefix = embodiment_schema_prefix(
             json.loads((self.root / "meta/info.json").read_text(encoding="utf-8"))["robot_type"])
-        selected = [name.removeprefix(prefix) for name in embodiments] if embodiments else [
-            name for name in available if action_space == "legacy" or name != HUMAN_EEF_EMBODIMENT]
-        selected = [name if name in available else dexterous_body_alias(name) for name in selected]
-        if action_space == "unified72" and HUMAN_EEF_EMBODIMENT in selected:
-            raise ValueError("human_eef supplies the selected IK embodiment's EEF; select IK embodiment names")
-        names = tuple(name for name in selected if name in available)
-        if not names or len(set(names)) != len(names) or len(names) > 63:
-            raise ValueError(f"Require 1..63 distinct available embodiments in {self.root}: {selected}")
+        names = retarget_body_names(self.table, prefix, embodiments, action_space)
         self.body_ids = [available.index(name) for name in names]
         self.eef_id = available.index(HUMAN_EEF_EMBODIMENT) if HUMAN_EEF_EMBODIMENT in available else None
         self.with_eef = [action_space == "unified72" and self.eef_id is not None

@@ -10,7 +10,7 @@ import torch.nn.functional as F
 WORLD_GROUPS = ("O", "R", "M", "G")
 GROUPS = (*WORLD_GROUPS, "A")
 VISIBLE = {"O": ("O",), "R": ("O", "R"), "M": ("O", "M"), "G": ("O", "R", "M", "G"),
-           "A": ("O", "R", "M", "G", "A")}
+           "A": ("O","G", "A")}
 ATTENTION_MASKS = {
     "causual": VISIBLE,
     "video_enhance": {**VISIBLE, "R": ("O", "R", "G"), "M": ("O", "M", "G"), "G": ("O", "G")},
