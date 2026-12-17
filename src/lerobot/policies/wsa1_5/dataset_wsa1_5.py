@@ -29,7 +29,10 @@ from lerobot.datasets.synthetic_embodiment import (
 )
 from lerobot.transforms.core import NormalizeTransformFn
 
-from .action_geometry import action_stats_metadata, eef_from_xyzw, eef_to_xyzw, transform_action
+from .action_geometry import (
+    EEF_STATS_REPRESENTATION, LEGACY_EEF_STATS_REPRESENTATION,
+    action_stats_metadata, eef_from_xyzw, eef_to_xyzw, transform_action,
+)
 from .configuration_wsa1_5 import WSA1_5DatasetConfig
 from .text_embeddings import PROMPT_VERSION, TextEmbeddingCache
 from .utils.temporal import history_indices
@@ -222,7 +225,6 @@ class ActionCodec:
                 schema = schema.for_action_space("unified72")
         schema.validate_feature_shapes(meta.features)
         self.schema = schema
-        self.control_mode = control_mode(self.schema)
         self.config = config
         self.state_keys, self.action_keys = self.schema.get_state_keys(), self.schema.get_action_keys()
         present = [key in meta.features for key in self.action_keys]
@@ -232,10 +234,6 @@ class ActionCodec:
         self.has_state = all(key in meta.features for key in self.state_keys)
         if self.has_action and not self.has_state:
             raise ValueError("Action supervision requires the current state features declared by the schema")
-        if (self.has_action and config.action_mode == "delta"
-                and self.control_mode in {"endpose_effector", "joint_and_endpose_effector"}
-                and not self.schema.eef_quaternion_order):
-            raise ValueError(f"{self.schema.robot_type}: EEF delta requires a declared quaternion layout")
         self.stats = {}
         if not self.has_state and not self.has_action:
             return  # Masked placeholders for world-only sources in a mixed dataset.
@@ -248,8 +246,13 @@ class ActionCodec:
             if key not in stats:
                 raise KeyError(f"{schema.robot_type}: missing normalization statistics for {key}")
             source_stats = stats[key]
-            if expected_metadata and key in self.action_keys:
-                actual_metadata = {name: source_stats.get(name) for name in expected_metadata}
+            representation = source_stats.get("representation")
+            if key in self.action_keys and (expected_metadata or representation in {
+                EEF_STATS_REPRESENTATION, LEGACY_EEF_STATS_REPRESENTATION,
+            }):
+                actual_metadata = {name: source_stats.get(name) for name in ("representation", "action_mode")}
+                if actual_metadata == {"representation": LEGACY_EEF_STATS_REPRESENTATION, "action_mode": "abs"}:
+                    actual_metadata["representation"] = EEF_STATS_REPRESENTATION
                 if actual_metadata != expected_metadata:
                     raise ValueError(
                         f"{schema.robot_type}: incompatible statistics for {key}; "

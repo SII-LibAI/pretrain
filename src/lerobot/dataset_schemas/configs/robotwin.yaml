@@ -4,7 +4,7 @@ embodiment_name: aloha
 description: "RoboTwin ALOHA 双臂末端与关节控制"
 
 # Legacy 直接使用原始 16 维末端向量：左臂 (xyz, wxyz, 夹爪)，右臂同序。
-# delta 模式对位置做差，四元数和夹爪保留绝对值。
+# delta 模式对位置做差，四元数和夹爪保留绝对值。先按源 wxyz 列归一化，再重排到模型的 xyzw 槽位。
 action_mode: end_effector
 action_mask_spec: [3, -5, 3, -5]
 feature_mapping:

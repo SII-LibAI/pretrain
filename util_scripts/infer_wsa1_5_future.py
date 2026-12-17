@@ -10,8 +10,7 @@ python util_scripts/infer_wsa1_5_future.py \
     --omega-checkpoint /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/DATASET/model/vggt-omega/vggt_omega_1b_256_text.pt \
     --text-encoder-path "$WAN_MODEL_PATH/models_t5_umt5-xxl-enc-bf16.pth" \
     --tokenizer-path "$WAN_MODEL_PATH/google/umt5-xxl" \
-    --with-action \
-    --external-stats-path /inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/stats/robotwin/legacy/abs/stats.json  
+          
 """
 """从 LeRobot V3 抽取当前观测和文本，按 checkpoint 配置预测未来 RGB。"""
 import argparse

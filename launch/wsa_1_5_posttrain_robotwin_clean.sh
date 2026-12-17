@@ -12,14 +12,18 @@ export CUDAToolkit_ROOT="$CONDA_PREFIX"
 export PATH="$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
 export HF_LEROBOT_HOME="$PWD/data"
+export NCCL_DEBUG=INFO
+export NCCL_DEBUG_SUBSYS=INIT,NET
+export NCCL_NET_PLUGIN=/inspire/hdd/global_public/libnccl-net.so
+
 
 if [[ -n "${RESUME_CONFIG:-}" ]]; then
     TRAIN_ARGS=(--config_path="$RESUME_CONFIG" --resume=true)
 else
     DATA_ROOT="${DATA_ROOT:-/inspire/hdd/global_user/zhangjianing-253108140206/dataset/RoboTwin-LeRobot-v30-eef}"
-    INIT_CHECKPOINT_PATH="${INIT_CHECKPOINT_PATH:-null}"
+    INIT_CHECKPOINT_PATH="${INIT_CHECKPOINT_PATH:-/inspire/hdd/global_user/zhangjianing-253108140206/dataset/model/midtrain-fromhumanwam/2w}"
     ENABLE_ACTION="${ENABLE_ACTION:-true}"
-    WAN_MODEL_PATH="${WAN_MODEL_PATH:-/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/DATASET/model/Wan2.2-TI2V-5B}"
+    WAN_MODEL_PATH="${WAN_MODEL_PATH:-/inspire/hdd/global_user/zhangjianing-253108140206/dataset/model/wan}"
     # 只发现 Clean 数据集
     DATASET_REPO_ID="$(
         find -L "${DATA_ROOT}" \
@@ -56,7 +60,7 @@ else
         --policy.rgb_height="${RGB_HEIGHT:-384}"
         --policy.rgb_width="${RGB_WIDTH:-352}"
         --policy.enable_rgb="${ENABLE_RGB:-true}"
-        --policy.enable_motion="${ENABLE_MOTION:-true}"
+        --policy.enable_motion="${ENABLE_MOTION:-false}"
         --policy.enable_3d_queries="${ENABLE_3D_QUERIES:-true}"
         --policy.action_hidden_dim="${ACTION_HIDDEN_DIM:-1024}"
         --policy.action_ffn_dim="${ACTION_FFN_DIM:-4096}"
@@ -64,7 +68,7 @@ else
         --policy.action_frame_stride="${ACTION_FRAME_STRIDE:-1}"
         --policy.action_sampler_steps="${ACTION_SAMPLER_STEPS:-12}"
         --policy.num_history_frame=0
-        --policy.action_mode="${ACTION_MODE:-abs}"
+        --policy.action_mode="${ACTION_MODE:-delta}"
         --policy.rgb_finetune_mode="${RGB_FINETUNE_MODE:-full}"
         --policy.lambda_rgb="${LAMBDA_RGB:-1}"
         --policy.lambda_motion="${LAMBDA_MOTION:-0}"
@@ -77,7 +81,7 @@ else
         --policy.action_lr="${ACTION_LR:-1e-4}"
         --policy.optimizer_weight_decay="${WEIGHT_DECAY:-0.01}"
         --policy.scheduler_warmup_steps="${SCHEDULER_WARMUP_STEPS:-600}"
-        --policy.scheduler_decay_steps="${SCHEDULER_DECAY_STEPS:-10740}"
+        --policy.scheduler_decay_steps="${SCHEDULER_DECAY_STEPS:-10742}"
         --policy.scheduler_decay_lr_ratio="${SCHEDULER_DECAY_LR_RATIO:-0.01}"
         --policy.omega_checkpoint_path="${OMEGA_CHECKPOINT_PATH:-/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/DATASET/model/vggt-omega/vggt_omega_1b_256_text.pt}"
         --policy.load_text_encoder="${LOAD_TEXT_ENCODER:-false}"
@@ -98,12 +102,12 @@ else
         --dataset.use_subtask="${USE_SUBTASK:-false}"
         --dataset.image_augment="${IMAGE_AUGMENT:-false}"
         --dataset.object_paste="${OBJECT_PASTE:-false}"
-        --dataset.text_embedding_dir="${TEXT_EMBEDDING_DIR:-meta/quick_check_eef_abs}"
-        --dataset.external_stats_path="${EXTERNAL_STATS_PATH:-/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/stats/robotwin/new-plan/stats.json}"
+        --dataset.text_embedding_dir="${TEXT_EMBEDDING_DIR:-meta/wsa15-eef72-delta}"
+        --dataset.external_stats_path="${EXTERNAL_STATS_PATH:-/inspire/hdd/global_user/zhangjianing-253108140206/stats/robotwin/clean-h32-delta/stats.json}"
         --dataset.image_augmentation_config="${IMAGE_AUGMENTATION_CONFIG:-configs/augmentation/robotwin_conservative.yaml}"
         --dataset.dist_loading="${DIST_LOADING:-true}"
-        --output_dir="${OUTPUT_DIR:-outputs/wsa1_5_robotwin-quick-check/$(date +%Y_%m_%d_%H_%M_%S)}"
-        --batch_size="${BATCH_SIZE:-32}"
+        --output_dir="${OUTPUT_DIR:-outputs/wsa1_5_robotwin-from2w/$(date +%Y_%m_%d_%H_%M_%S)}"
+        --batch_size="${BATCH_SIZE:-16}"
         --num_workers="${NUM_WORKERS:-12}"
         --steps="${STEPS:-10742}"
         --seed="${SEED:-42}"

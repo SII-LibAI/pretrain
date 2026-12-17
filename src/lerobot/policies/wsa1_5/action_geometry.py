@@ -3,7 +3,8 @@
 import torch
 
 
-EEF_STATS_REPRESENTATION = "eef_xyzw_relative_quaternion_v1"
+EEF_STATS_REPRESENTATION = "eef_xyzw_absolute_quaternion_v1"
+LEGACY_EEF_STATS_REPRESENTATION = "eef_xyzw_relative_quaternion_v1"
 
 
 def quaternion_slices(dim, starts=None):
@@ -27,13 +28,6 @@ def unit_quaternion(quat):
     return torch.where(quat[..., 3:] < 0, -quat, quat)
 
 
-def _multiply(left, right):
-    lv, lw = left[..., :3], left[..., 3:]
-    rv, rw = right[..., :3], right[..., 3:]
-    xyz = lw * rv + rw * lv + torch.cross(lv.expand_as(rv), rv, dim=-1)
-    return torch.cat((xyz, lw * rw - (lv * rv).sum(dim=-1, keepdim=True)), dim=-1)
-
-
 def eef_to_xyzw(value, order, starts=None):
     if order is None:
         return value
@@ -49,20 +43,21 @@ def eef_to_xyzw(value, order, starts=None):
 
 
 def eef_from_xyzw(value, order, starts=None):
-    if order != "wxyz":
+    if order is None:
         return value
+    if order not in {"xyzw", "wxyz"}:
+        raise ValueError(f"Unknown EEF quaternion order {order!r}")
     result = value.clone()
     for slot in quaternion_slices(value.shape[-1], starts):
-        result[..., slot] = value[..., slot][..., [3, 0, 1, 2]]
+        quat = unit_quaternion(value[..., slot])
+        result[..., slot] = quat[..., [3, 0, 1, 2]] if order == "wxyz" else quat
     return result
 
 
 def transform_action(action, state, schema, mode, *, inverse=False):
-    """Apply or undo the current-state anchored action transform in XYZW order."""
-    order = schema.eef_quaternion_order
-    starts = schema.eef_quaternion_starts
+    """Apply or undo the schema-masked difference from the current state."""
     if mode == "abs":
-        return eef_to_xyzw(action, "xyzw", starts) if inverse and order else action
+        return action
     if mode != "delta":
         raise ValueError(f"Unknown action mode {mode!r}")
     mask = schema.action_mask.to(action.device)
@@ -70,18 +65,7 @@ def transform_action(action, state, schema, mode, *, inverse=False):
         raise ValueError("Delta action requires aligned state/action coordinates and an explicit mask")
     anchor = state.unsqueeze(-2)
     offset = torch.where(mask, anchor, 0)
-    result = action + offset if inverse else action - offset
-    if order:
-        for slot in quaternion_slices(action.shape[-1], starts):
-            current = anchor[..., slot]
-            target = unit_quaternion(action[..., slot])
-            if inverse:
-                relative = _multiply(current, target)
-            else:
-                conjugate = torch.cat((-current[..., :3], current[..., 3:]), dim=-1)
-                relative = _multiply(conjugate, target)
-            result[..., slot] = unit_quaternion(relative)
-    return result
+    return action + offset if inverse else action - offset
 
 
 def action_stats_metadata(schema, mode):
