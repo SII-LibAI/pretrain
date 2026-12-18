@@ -13,7 +13,7 @@ export INIT_VIDEO_CHECKPOINT="$MODELS/human-wam/pretrained/step_040000.pt"
 export ACTION_INIT_CHECKPOINT_PATH="$PROJECT/outputs/wsa1_5_midtrain/2026_11_30_08_55_33/checkpoints/030000/pretrained_model"
 export WAN_MODEL_PATH="$MODELS/wan"
 export OMEGA_CHECKPOINT_PATH="$MODELS/vggt_omega_1b_256_text.pt"
-export DATA_ROOT="$PROJECT/data/pre-train"
+export DATA_ROOT="/inspire/ssd/project/embodied-basic-model/zhangjianing-253108140206/InternVLA-A-series/data/pre-train"
 export RETARGET_STATS_DIR="$PROJECT/stats/midtrain_delta_h32_s3_r1_active"
 export IDLE_MOTION_THRESHOLD=0.03 IDLE_ROTATION_THRESHOLD=0.1
 
@@ -53,12 +53,12 @@ find -L "$DATA_ROOT" -type f -path '*/meta/annotations/action.parquet' -print |
     printf '%s\n' "${path%/meta/annotations/action.parquet}"
   done > "$ROOTS_FILE"
 
-export RETARGET_STATS_DIR="$PROJECT/stats/midtrain_delta_h32_s3_r1_active"
+export RETARGET_STATS_DIR="$PROJECT/stats/midtrain_abs_h32_s3_r1_active"
 PYTHONPATH="$PROJECT/src${PYTHONPATH:+:$PYTHONPATH}" \
 python util_scripts/compute_synthetic_embodiment_stats.py \
   --dataset-roots-file "$ROOTS_FILE" --output-dir "$RETARGET_STATS_DIR" \
-  --action-space unified72 --active-head --action-mode delta --chunk-size 32 --stride 1 \
-  --idle-motion-threshold 0.03 --idle-rotation-threshold 0.1
+  --action-space unified72 --active-head --action-mode abs --chunk-size 32 --stride 1 \
+  --idle-motion-threshold 0.03 --idle-rotation-threshold 0.1 --num-workers 100
 ```
 
 ## 3. Prompt 与离线缓存

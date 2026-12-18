@@ -323,7 +323,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--num-workers",
         type=int,
-        default=8,
+        default=100,
         help="Number of spawned processes computing dataset roots in parallel.",
     )
     return parser.parse_args()

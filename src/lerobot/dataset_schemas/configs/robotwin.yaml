@@ -11,23 +11,22 @@ feature_mapping:
   observation.state: [observation.state.endpose]
   action: [observation.action.endpose]
 
-# unified72 先拼接 EEF16 和 joint14。关节角做差，每侧的夹爪共用一个槽位，取关节向量里的值。
-unified_action_mode: joint_and_endpose_effector
-unified_action_mask_spec: [3, -5, 3, -5, 6, -1, 6, -1]
+# 双臂 EEF16。源四元数为 wxyz，模型槽位使用 xyzw。
+unified_action_mode: end_effector
+unified_action_mask_spec: [3, -5, 3, -5]
 unified_feature_mapping:
-  observation.state: [observation.state.endpose, observation.state]
-  action: [observation.action.endpose, action]
+  observation.state: [observation.state.endpose]
+  action: [observation.action.endpose]
+
 unified_action_reorder: &unified_robotwin
-  - [0, 3, 0, 3]        # 左臂 xyz
-  - [4, 7, 3, 6]        # 左臂四元数 x, y, z
-  - [3, 4, 6, 7]        # 左臂四元数 w
-  - [8, 11, 7, 10]      # 右臂 xyz
-  - [12, 15, 10, 13]    # 右臂四元数 x, y, z
-  - [11, 12, 13, 14]    # 右臂四元数 w
-  - [22, 23, 14, 15]    # 左夹爪
-  - [29, 30, 16, 17]    # 右夹爪
-  - [16, 22, 58, 64]    # 左臂关节
-  - [23, 29, 65, 71]    # 右臂关节
+  - [0, 3, 0, 3]       # 左腕 xyz
+  - [4, 7, 3, 6]       # 左腕四元数 xyz
+  - [3, 4, 6, 7]       # 左腕四元数 w
+  - [8, 11, 7, 10]     # 右腕 xyz
+  - [12, 15, 10, 13]   # 右腕四元数 xyz
+  - [11, 12, 13, 14]   # 右腕四元数 w
+  - [7, 8, 14, 15]     # 左夹爪
+  - [15, 16, 16, 17]   # 右夹爪
 unified_state_reorder: *unified_robotwin
 
 image_mapping:

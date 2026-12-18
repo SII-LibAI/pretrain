@@ -62,7 +62,7 @@ def load_action_expert_weights(policy, directory):
     if source.get("action_space") == "unified72" and source.get("active_head") is True:
         for name in ("state_dim", "action_dim"):
             source.setdefault(f"max_{name}", source.get(name))
-    for field in ("max_state_dim", "max_action_dim", "action_mode"):
+    for field in ("max_state_dim", "max_action_dim"):
         if source.get(field) != getattr(policy.config, field):
             raise ValueError(f"Action checkpoint {field} does not match the target policy")
     with safe_open(str(directory / "model.safetensors"), framework="pt", device="cpu") as checkpoint:
@@ -70,6 +70,9 @@ def load_action_expert_weights(policy, directory):
             state = {key.removeprefix(prefix): checkpoint.get_tensor(key)
                      for key in checkpoint.keys() if key.startswith(prefix)}
             load_report(expert, state, name=f"WSA Action initialization {prefix[:-1]}", strict=True)
+    if source.get("action_mode") != policy.config.action_mode:
+        logging.info("[WSA init] Action weight transfer across action modes: %s -> %s",
+                     source.get("action_mode"), policy.config.action_mode)
 
 
 def load_stage1_policy(module, directory):
