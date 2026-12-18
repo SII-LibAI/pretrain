@@ -35,7 +35,7 @@ class ActionExpert(nn.Module):
         self.time_embedding = nn.Sequential(nn.Linear(config.freq_dim, width), nn.SiLU(), nn.Linear(width, width))
         self.time_projection = nn.Sequential(nn.SiLU(), nn.Linear(width, width * 6))
         self.blocks = nn.ModuleList([DiTBlock(width, config.head_dim, config.num_heads, config.action_ffn_dim)
-                                    for _ in range(config.action_num_layers or config.num_layers)])
+                                    for _ in range(config.num_layers)])
         self.head = nn.Linear(width, config.max_action_dim)
         self.register_buffer("freqs", precompute_freqs_cis(config.head_dim, config.action_chunk_size)[:, None],
                              persistent=False)

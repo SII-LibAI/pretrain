@@ -377,13 +377,11 @@ def main():
                                           config.max_text_length, config.text_dim)
         condition = {"text_embedding": context.to(args.device), "text_valid": text_valid.to(args.device)}
         del encoder, tokenizer
-    if args.with_action:
-        # Use RGB's step count for the joint rollout in this visualization.
-        config.action_sampler_steps = config.sampler_steps
+    sampler_steps = config.action_sampler_steps if args.with_action else config.sampler_steps
     policy = WSA1_5_Policy.from_pretrained(args.checkpoint, config=config).eval()
     print(f"样本：{source['dataset_root']} episode={source['episode_index']} frame={source['frame_index']}", flush=True)
     print(f"预测未来 {config.future_frames} 帧，尺寸 {config.rgb_height}x{config.rgb_width}，"
-          f"采样步数 {config.sampler_steps}", flush=True)
+          f"采样步数 {sampler_steps}", flush=True)
     source.update(checkpoint=str(args.checkpoint.resolve()), enable_action=config.enable_action,
                   with_action=args.with_action)
     if args.with_action:
@@ -407,7 +405,7 @@ def main():
     save_prediction(args.output, observed, prediction, config, source, gt)
     print(f"已保存当前图、逐时刻 RGB/motion 对比及目标 3D 深度对比：{args.output}")
     metadata = {"prompt": prompt, "seed": args.seed, "future_frames": config.future_frames,
-                "sampler_steps": config.sampler_steps, **source}
+                "sampler_steps": sampler_steps, **source}
     (args.output / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
     return metadata
 

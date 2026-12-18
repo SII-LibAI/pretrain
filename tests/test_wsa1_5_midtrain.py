@@ -76,7 +76,7 @@ def test_training_and_stats_share_retarget_windows(tmp_path, monkeypatch, mode, 
     assert first["state"].shape == (79,)
     assert first["targets"]["action_valid_mask"][0].tolist() == codec.action_dims_valid.tolist()
     assert first["targets"]["action_valid_mask"][:, 58:64].all()
-    assert first["condition_text"] in dataset_prompts(tmp_path)
+    assert first["condition_text"] in dataset_prompts(tmp_path, action_mode=mode)
     state, raw = source.read_window(0, 0)
     result = codec.decode(first["targets"]["action"], {"observation.state": state})
     torch.testing.assert_close(result, torch.from_numpy(raw))

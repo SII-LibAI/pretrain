@@ -11,7 +11,7 @@ from safetensors.torch import save_file
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.datasets import lerobot_dataset
 from lerobot.policies.wsa1_5.modeling_wsa1_5 import WSA1_5_Policy
-from lerobot.policies.wsa1_5.dataset_wsa1_5 import condition_text
+from lerobot.policies.wsa1_5.dataset_wsa1_5 import condition_text, robot_prompt_suffix, robot_prompt_suffixes
 from lerobot.policies.wsa1_5.text_embeddings import PROMPT_VERSION, text_embedding_path
 from test_wsa1_5_action import action_config, make_action_data
 from test_wsa1_5_dataset import make_data
@@ -39,7 +39,9 @@ def test_dataset_inference_uses_only_current_rgb_and_checkpoint_frame_count(tmp_
     TrainPipelineConfig(policy=cfg, dataset=data).save_pretrained(checkpoint)
     cache = root / data.text_embedding_dir
     cache.mkdir(parents=True)
-    prompt = condition_text({"task_instruction": "knit"})
+    mode = cfg.action_mode if cfg.enable_action else "none"
+    prompt = condition_text({"task_instruction": "knit"}) + robot_prompt_suffixes(
+        root, dataset.base.meta.robot_type, mode)[0]
     save_file({"context": torch.ones(2, cfg.text_dim, dtype=torch.bfloat16),
                "valid": torch.ones(2, dtype=torch.bool)}, text_embedding_path(cache, prompt),
               metadata={"prompt_version": PROMPT_VERSION, "text": prompt,
@@ -130,7 +132,9 @@ def test_action_checkpoint_future_does_not_require_target_stats(tmp_path, monkey
     args = SimpleNamespace(checkpoint=checkpoint, dataset_root=tmp_path, seed=7, episode_index=0, frame_index=8,
                            with_action=False, external_stats_path=None)
     observed, valid, prompt, source, cache, reference = script.load_observation(args, config)
-    assert prompt == condition_text({"task_instruction": "knit"})
+    expected_prompt = condition_text({"task_instruction": "knit"}) + robot_prompt_suffix(
+        dataset.action_codec.schema, config.action_mode)
+    assert prompt == expected_prompt
     assert reference[0].action_codec is None
     assert observed.shape == (1, 3, config.rgb_height, config.rgb_width)
     assert source["frame_index"] == 8 and len(seen) == 1
@@ -140,5 +144,5 @@ def test_action_checkpoint_future_does_not_require_target_stats(tmp_path, monkey
         script.load_observation(args, config)
     args.external_stats_path = tmp_path / "action_stats.json"
     _, _, prompt, _, _, reference = script.load_observation(args, config)
-    assert prompt == condition_text({"task_instruction": "knit"})
+    assert prompt == expected_prompt
     assert script.load_action_condition(reference, config)["state"].shape == (1, 79)

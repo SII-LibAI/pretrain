@@ -17,7 +17,7 @@ from safetensors.torch import save_file
 
 from evaluation.RoboTwin.wsa1_5 import inference
 from evaluation.RoboTwin.wsa1_5.policy import WSA1_5Agent, build_observation, load_codec, prepare_action
-from lerobot.policies.wsa1_5.dataset_wsa1_5 import compose_rgb_views, condition_text
+from lerobot.policies.wsa1_5.dataset_wsa1_5 import compose_rgb_views, condition_text, robot_prompt_suffix
 from lerobot.policies.wsa1_5.text_embeddings import PROMPT_VERSION, text_embedding_path
 from test_wsa1_5_action import action_config, action_policy
 
@@ -49,9 +49,9 @@ def observation(position=2, head=255):
         "joint_action": {"vector": np.array([position, 3, 4, 5, 6, 7, .2, 8, 9, 10, 11, 12, 13, .8], np.float32)}}
 
 
-def save_text(directory, cfg, text="move"):
+def save_text(directory, cfg, codec, text="move"):
     directory.mkdir(exist_ok=True)
-    prompt = condition_text({"task_instruction": text})
+    prompt = condition_text({"task_instruction": text}) + robot_prompt_suffix(codec.schema, cfg.action_mode)
     save_file({"context": torch.ones(2, cfg.text_dim, dtype=torch.bfloat16),
                "valid": torch.ones(2, dtype=torch.bool)}, text_embedding_path(directory, prompt),
               metadata={"prompt_version": PROMPT_VERSION, "text": prompt,
@@ -97,7 +97,7 @@ def test_observation_matches_training_layout_and_codec(tmp_path):
 @pytest.mark.parametrize("mode", ["delta", "abs"])
 def test_replans_use_planning_state_history_and_reset(tmp_path, mode):
     cfg, codec, _ = codec_fixture(tmp_path, mode)
-    save_text(tmp_path / "cache", cfg)
+    save_text(tmp_path / "cache", cfg, codec)
     policy = RecordingPolicy(cfg)
     agent = WSA1_5Agent(policy, codec, infer_horizon=2, text_cache=tmp_path / "cache")
     agent.reset(80)
@@ -118,7 +118,10 @@ def test_replans_use_planning_state_history_and_reset(tmp_path, mode):
     assert policy.calls[1][0]["history_valid"][:, -1].all()
     assert policy.calls[1][0]["history_rgb"][0, -1, 0, 0, 0] == 1
     assert policy.calls[1][0]["state"].shape == (1, 79)
-    assert policy.calls[0][0]["condition_text"][0] == condition_text({"task_instruction": "move"})
+    assert policy.calls[0][0]["condition_text"][0] == (
+        condition_text({"task_instruction": "move"})
+        + f"\nRobot Embodiment: aloha\nControl Mode: joint\nAction Mode: {mode}"
+    )
     with pytest.raises(ValueError, match="reset"):
         agent.step(observation(), "changed task")
     agent.reset(90)
@@ -209,7 +212,7 @@ def test_external_text_encoder_is_lazy_frozen_and_reused(tmp_path, monkeypatch):
 def test_real_tiny_policy_generates_physical_14d_joint_action(tmp_path):
     cfg, codec, _ = codec_fixture(tmp_path)
     policy = action_policy(history_frame_stride=2)
-    save_text(tmp_path / "cache", cfg)
+    save_text(tmp_path / "cache", cfg, codec)
     agent = WSA1_5Agent(policy, codec, text_cache=tmp_path / "cache")
     action, image = agent.step(observation(), "move")
     assert action.shape == (14,) and np.isfinite(action).all()

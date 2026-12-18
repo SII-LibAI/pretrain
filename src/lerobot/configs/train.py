@@ -13,7 +13,9 @@
 # limitations under the License.
 import builtins
 import datetime as dt
+import json
 import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -178,6 +180,19 @@ class TrainPipelineConfig(HubMixin):
 
         cli_args = kwargs.pop("cli_args", [])
         with draccus.config_type("json"):
+            if config_file is None:
+                raise FileNotFoundError(f"{TRAIN_CONFIG_NAME} not found in {model_id}")
+            with open(config_file, encoding="utf-8") as f:
+                saved = json.load(f)
+            policy = saved.get("policy")
+            if isinstance(policy, dict) and policy.get("type") == "WSA_1_5":
+                from lerobot.policies.wsa1_5.configuration_wsa1_5 import migrate_saved_policy_config
+
+                migrate_saved_policy_config(policy)
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    migrated = Path(temp_dir) / TRAIN_CONFIG_NAME
+                    migrated.write_text(json.dumps(saved), encoding="utf-8")
+                    return draccus.parse(cls, migrated, args=cli_args)
             return draccus.parse(cls, config_file, args=cli_args)
 
 

@@ -10,9 +10,11 @@ export CUDA_HOME="$CONDA_PREFIX" CUDA_PATH="$CONDA_PREFIX" CUDAToolkit_ROOT="$CO
 export PATH="$CUDA_HOME/bin:$PATH"
 export HF_LEROBOT_HOME="$PROJ_ROOT/data"
 export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
-export NCCL_DEBUG=INFO
-export NCCL_DEBUG_SUBSYS=INIT,NET
-export NCCL_NET_PLUGIN=/inspire/hdd/global_public/libnccl-net.so
+export NCCL_DEBUG="${NCCL_DEBUG:-INFO}"
+export NCCL_DEBUG_SUBSYS="${NCCL_DEBUG_SUBSYS:-INIT,NET}"
+if [[ ! -v NCCL_NET_PLUGIN && -f /inspire/hdd/global_public/libnccl-net.so ]]; then
+    export NCCL_NET_PLUGIN=/inspire/hdd/global_public/libnccl-net.so
+fi
 
 if [[ -n "${RESUME_CONFIG:-}" ]]; then
     TRAIN_ARGS=(--config_path="$RESUME_CONFIG" --resume=true)

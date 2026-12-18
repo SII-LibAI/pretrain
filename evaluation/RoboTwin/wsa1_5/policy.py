@@ -11,7 +11,7 @@ import torch
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.dataset_schemas import get_schema
 from lerobot.policies.wsa1_5.configuration_wsa1_5 import WSA1_5Config
-from lerobot.policies.wsa1_5.dataset_wsa1_5 import ActionCodec, compose_rgb_views, condition_text
+from lerobot.policies.wsa1_5.dataset_wsa1_5 import ActionCodec, compose_rgb_views, condition_text, robot_prompt_suffix
 from lerobot.policies.wsa1_5.initialization import load_report, read_checkpoint
 from lerobot.policies.wsa1_5.modeling_wsa1_5 import WSA1_5_Policy, construction_dtype
 from lerobot.policies.wsa1_5.text_embeddings import TextEmbeddingCache, encode_text, text_embedding_path
@@ -227,7 +227,8 @@ class WSA1_5Agent:
         batch = {key: value.to(self.device) for key, value in batch.items()}
         self.history.append(batch["observed_rgb"], batch["observed_valid"])
         if not self.actions:
-            text = condition_text({"task_instruction": instruction})
+            text = condition_text({"task_instruction": instruction}) + robot_prompt_suffix(
+                self.codec.schema, self.config.action_mode)
             batch["condition_text"] = [text]
             batch.update(self.text_condition(text))
             if self.config.num_history_frame:

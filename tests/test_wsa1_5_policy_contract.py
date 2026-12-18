@@ -49,15 +49,23 @@ def test_real_registries_and_serialization(tmp_path):
     path = tmp_path / "config.json"
     legacy = json.loads(path.read_text(encoding="utf-8"))
     del legacy["attention_mask"]
+    legacy.update(goal_conditioning="joint", goal_sampler_steps=5, action_num_layers=None)
     path.write_text(json.dumps(legacy), encoding="utf-8")
-    assert PreTrainedConfig.from_pretrained(tmp_path).attention_mask == "causual"
+    restored = PreTrainedConfig.from_pretrained(tmp_path)
+    assert restored.attention_mask == "causual"
+    assert {"goal_conditioning", "goal_sampler_steps", "action_num_layers"}.isdisjoint(draccus.encode(restored))
+    assert PreTrainedConfig.from_pretrained(tmp_path, cli_overrides=["--sampler_steps=5"]).sampler_steps == 5
+    legacy["goal_conditioning"] = "noisy_target_estimate"
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    with pytest.raises(ValueError, match="joint"):
+        PreTrainedConfig.from_pretrained(tmp_path)
     with pytest.raises(ValueError, match="attention_mask"):
         small_config(attention_mask="unknown")
 
 
 def test_dataset_and_policy_configs_share_module_and_roundtrip(tmp_path):
     assert WSA1_5DatasetConfig.__module__ == WSA1_5Config.__module__
-    cfg = TrainPipelineConfig(policy=small_config(), dataset=WSA1_5DatasetConfig(
+    cfg = TrainPipelineConfig(policy=small_config(enable_action=True), dataset=WSA1_5DatasetConfig(
         repo_id="nested/fixture", root="collection", view_keys=["rgb", "", ""],
         frame_stride=2, future_frames=32, text_embedding_dir="meta/custom_text"))
     path = tmp_path / "train_config.json"
@@ -68,6 +76,14 @@ def test_dataset_and_policy_configs_share_module_and_roundtrip(tmp_path):
     assert restored.policy == cfg.policy
     assert draccus.encode(restored)["dataset"]["type"] == "wsa1_5"
     assert restored.policy.type == "WSA_1_5"
+    saved = draccus.encode(cfg)
+    saved["policy"].update(goal_sampler_steps=8, goal_conditioning="joint", action_num_layers=3)
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    assert TrainPipelineConfig.from_pretrained(path, cli_args=["--resume=true"]).policy == cfg.policy
+    saved["policy"]["action_num_layers"] = 2
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    with pytest.raises(ValueError, match="Parallel MoT"):
+        TrainPipelineConfig.from_pretrained(path)
 
 
 @pytest.mark.parametrize("modules", [
@@ -124,8 +140,6 @@ def test_inference_accepts_no_target_fields():
     assert set(params) == {"self", "observed_rgb", "text", "seed", "observed_valid", "text_embedding", "text_valid"}
     with pytest.raises(ValueError, match="explicit targets"):
         small_policy().training_forward({})
-    with pytest.raises(ValueError, match="joint"):
-        small_config(goal_conditioning="noisy_target_estimate")
 
 
 def test_existing_multi_dataset_and_weighted_dataloader(tmp_path, monkeypatch):

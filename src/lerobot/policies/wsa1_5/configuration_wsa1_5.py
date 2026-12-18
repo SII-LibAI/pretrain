@@ -12,6 +12,18 @@ from .attention import attention_visibility
 from .utils.temporal import TemporalLayout
 
 
+def migrate_saved_policy_config(config):
+    """Drop retired fields while checking the MoT layout of legacy checkpoints."""
+    config.pop("goal_sampler_steps", None)
+    if config.pop("goal_conditioning", "joint") != "joint":
+        raise ValueError("Only joint O/R/M/G mixed-attention 3D conditioning is supported")
+    action_depth = config.pop("action_num_layers", None)
+    if config.get("enable_action") and action_depth is not None and (
+        type(action_depth) is not int or action_depth != config.get("num_layers", 30)
+    ):
+        raise ValueError("Parallel MoT requires the saved action depth to equal num_layers")
+
+
 @PreTrainedConfig.register_subclass("WSA_1_5")
 @dataclass
 class WSA1_5Config(PreTrainedConfig):
@@ -67,9 +79,6 @@ class WSA1_5Config(PreTrainedConfig):
     gradient_accumulation_steps: int = 1
     flow_shift: float = 5.0
     sampler_steps: int = 20
-    # Legacy checkpoint field; joint 3D training performs no extra sampling.
-    goal_sampler_steps: int | None = None
-    goal_conditioning: str = "joint"
     rgb_lr: float = 1e-5
     motion_lr: float = 5e-5
     goal_lr: float = 5e-5
@@ -83,7 +92,6 @@ class WSA1_5Config(PreTrainedConfig):
     max_action_dim: int = 79
     action_hidden_dim: int = 1024
     action_ffn_dim: int = 4096
-    action_num_layers: int | None = None  # None follows the world backbone depth.
     action_chunk_size: int = 32
     action_frame_stride: int = 1
     action_sampler_steps: int = 10
@@ -133,9 +141,6 @@ class WSA1_5Config(PreTrainedConfig):
                 raise ValueError("num_history_frame must be a non-negative integer")
             if self.sparse_frame_encoding == "joint" and self.num_history_frame % 4:
                 raise ValueError("PrismWAM video history requires num_history_frame to be a multiple of 4 (history + current = 4n+1)")
-            if self.action_num_layers is not None and (type(self.action_num_layers) is not int
-                                                       or self.action_num_layers != self.num_layers):
-                raise ValueError("Parallel MoT requires action_num_layers == num_layers")
             if self.action_mode not in {"abs", "delta"}:
                 raise ValueError("action_mode must be abs or delta")
             if self.rgb_finetune_mode not in {"frozen", "lora", "full"}:
@@ -188,9 +193,6 @@ class WSA1_5Config(PreTrainedConfig):
             raise ValueError("Unsupported WSA dtype")
         if not any((self.enable_rgb, self.enable_motion, self.enable_3d_queries)):
             raise ValueError("Enable at least one supervised modality")
-        # Accept serialized legacy configs while making their new semantics explicit.
-        if self.goal_conditioning != "joint":
-            raise ValueError("Only joint O/R/M/G mixed-attention 3D conditioning is supported")
         if self.motion_initialization not in {"wan_width_interpolation", "random"} or self.goal_initialization not in {"wan_width_interpolation", "random"}:
             raise ValueError("Unknown expert initialization rule")
         if self.goal_hidden_dim % 2:

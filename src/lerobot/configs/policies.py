@@ -191,24 +191,22 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):  # type: igno
                     f"{CONFIG_NAME} not found on the HuggingFace Hub in {model_id}"
                 ) from e
 
-        # HACK: Parse the original config to get the config subclass, so that we can
-        # apply cli overrides.
-        # This is very ugly, ideally we'd like to be able to do that natively with draccus
-        # something like --policy.path (in addition to --policy.type)
-        with draccus.config_type("json"):
-            orig_config = draccus.parse(cls, config_file, args=[])
-
         if config_file is None:
             raise FileNotFoundError(f"{CONFIG_NAME} not found in {model_id}")
 
-        with open(config_file) as f:
+        with open(config_file, encoding="utf-8") as f:
             config = json.load(f)
+        if config.get("type") == "WSA_1_5":
+            from lerobot.policies.wsa1_5.configuration_wsa1_5 import migrate_saved_policy_config
 
-        config.pop("type")
-        with tempfile.NamedTemporaryFile("w+", delete=False, suffix=".json") as f:
-            json.dump(config, f)
-            config_file = f.name
-
+            migrate_saved_policy_config(config)
+        # Decode the saved config to resolve its subclass before applying CLI overrides.
+        orig_config = draccus.decode(cls, config)
         cli_overrides = policy_kwargs.pop("cli_overrides", [])
-        with draccus.config_type("json"):
-            return draccus.parse(orig_config.__class__, config_file, args=cli_overrides)
+        if not cli_overrides:
+            return orig_config
+        config.pop("type")
+        with tempfile.TemporaryDirectory() as temp_dir, draccus.config_type("json"):
+            config_path = Path(temp_dir) / CONFIG_NAME
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            return draccus.parse(orig_config.__class__, config_path, args=cli_overrides)

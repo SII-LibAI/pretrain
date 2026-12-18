@@ -66,16 +66,18 @@ def test_empty_rows_and_reference(backend):
     assert torch.isfinite(q.grad).all()
 
 
-@pytest.mark.parametrize("attention_mask,rows", [
-    ("causual", ("10000", "11000", "10100", "11110", "11111")),
-    ("video_enhance", ("10000", "11010", "10110", "10010", "11111")),
+@pytest.mark.parametrize("attention_mask,rows,action_dependencies", [
+    ("causual", ("10000", "11000", "10100", "11110", "10011"), ("O", "R", "M", "G", "A")),
+    ("video_enhance", ("10000", "11010", "10110", "10010", "10011"), ("O", "G", "A")),
 ])
 @pytest.mark.parametrize("checkpointing", [False, True])
-def test_all_causal_dependencies_and_gradients(checkpointing, attention_mask, rows):
+def test_all_causal_dependencies_and_gradients(checkpointing, attention_mask, rows, action_dependencies):
     expected = {group: dict(zip(ALL_GROUPS, [flag == "1" for flag in row], strict=True))
                 for group, row in zip(ALL_GROUPS, rows, strict=True)}
     dense = build_causal_attention_mask(dict.fromkeys(ALL_GROUPS, 1), attention_mask=attention_mask)
     assert dense.tolist() == [list(row.values()) for row in expected.values()]
+    # The causal mask lets Action receive RGB and Motion indirectly through Goal.
+    expected["A"] = {group: group in action_dependencies for group in ALL_GROUPS}
     states, experts = fixture(ALL_GROUPS)
     mot = CausalMoT(gradient_checkpointing=checkpointing, attention_mask=attention_mask)
     original, _ = mot(states, experts)

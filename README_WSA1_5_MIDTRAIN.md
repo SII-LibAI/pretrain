@@ -70,7 +70,8 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 PYTHONPATH="$PROJECT/src${PYTHONPATH:+:$PYTHONPATH}
 torchrun --standalone --nproc_per_node=4 util_scripts/precompute_wsa1_5_text_embeddings.py \
   --data-root "$DATA_ROOT" \
   --text-encoder-path "$WAN_MODEL_PATH/models_t5_umt5-xxl-enc-bf16.pth" \
-  --tokenizer-path "$WAN_MODEL_PATH/google/umt5-xxl" --batch-size 8
+  --tokenizer-path "$WAN_MODEL_PATH/google/umt5-xxl" --batch-size 8 \
+  --action-mode "${ACTION_MODE:-delta}" --use-subtask
 
 export LOAD_TEXT_ENCODER=false
 bash launch/wsa_1_5_midtrain.sh

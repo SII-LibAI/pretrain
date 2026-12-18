@@ -117,14 +117,14 @@ def test_openhuman_packs_current_wrists_and_predicts_only_head(monkeypatch, wris
 def test_five_group_mask_and_padding():
     actual = build_causal_attention_mask(dict.fromkeys(GROUPS, 1))
     expected = torch.tensor([[1, 0, 0, 0, 0], [1, 1, 0, 0, 0], [1, 0, 1, 0, 0],
-                             [1, 1, 1, 1, 0], [1, 1, 1, 1, 1]], dtype=torch.bool)
+                             [1, 1, 1, 1, 0], [1, 0, 0, 1, 1]], dtype=torch.bool)
     torch.testing.assert_close(actual, expected)
     valid = {g: torch.ones(2, 1, dtype=torch.bool) for g in GROUPS}
     valid["G"][0] = False
     padded = build_causal_attention_mask(dict.fromkeys(GROUPS, 1), valid_tokens=valid)
     assert not padded[0, :, 3].any() and not padded[0, :, :, 3].any()
     torch.testing.assert_close(padded[1, 0], expected)
-    assert VISIBLE["A"] == ("O", "R", "M", "G", "A")
+    assert VISIBLE["A"] == ("O", "G", "A")
 
 
 @pytest.mark.parametrize("frame,count,stride,expected,valid", [
@@ -190,7 +190,10 @@ def test_action_dataset_alignment_masks_normalization(tmp_path, monkeypatch, mod
     expected = torch.tensor([[v, v, v, 1., 0., 0., 0., v] * 2 for v in (58., 59.)])
     torch.testing.assert_close(decoded, expected)
     assert "Subtask" not in sample["condition_text"] and "home" not in sample["condition_text"]
-    assert sample["condition_text"] == condition_text({"task_instruction": "knit"})
+    assert sample["condition_text"] == (
+        condition_text({"task_instruction": "knit"})
+        + f"\nRobot Embodiment: aloha\nControl Mode: endpose_effector\nAction Mode: {mode}"
+    )
     early = ds[3]
     assert early["history_valid"][:, 0, 0, 0].tolist() == [False, False, False, True]
     # History timestamps come from the current episode only, never its future.
@@ -490,9 +493,7 @@ def test_stage2_config_parse_and_default_action_dimensions(tmp_path):
     assert stage2.max_state_dim == stage2.max_action_dim == 79
 
 
-def test_action_depth_and_lora_bad_targets():
-    with pytest.raises(ValueError, match="Parallel MoT"):
-        action_policy(action_num_layers=2)
+def test_lora_bad_targets():
     with pytest.raises(ValueError, match="does not match"):
         action_policy(rgb_finetune_mode="lora", rgb_lora_target_modules=("nonexistent",))
 
