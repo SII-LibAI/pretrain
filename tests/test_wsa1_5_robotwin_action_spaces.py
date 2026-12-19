@@ -1,4 +1,4 @@
-"""RoboTwin WXYZ boundaries and the model's XYZW EEF targets."""
+"""RoboTwin uses WXYZ in both its native EEF vectors and model slots."""
 from dataclasses import replace
 import json
 from types import SimpleNamespace
@@ -33,9 +33,9 @@ def joint_and_eef_schema():
                [16, 22, 58, 64], [23, 29, 65, 71]]
     return replace(
         get_schema("robotwin"),
-        action_mode="joint_and_endpose_effector",
-        action_mask_spec=[3, -5, 3, -5, 6, -1, 6, -1],
-        feature_mapping={"observation.state": ["observation.state.endpose", "observation.state"],
+        unified_action_mode="joint_and_endpose_effector",
+        unified_action_mask_spec=[3, -5, 3, -5, 6, -1, 6, -1],
+        unified_feature_mapping={"observation.state": ["observation.state.endpose", "observation.state"],
                          "action": ["observation.action.endpose", "action"]},
         unified_action_reorder=reorder,
         unified_state_reorder=reorder,
@@ -48,9 +48,8 @@ def test_robotwin_endpose_statistics_and_control(tmp_path, monkeypatch, mode):
 
     eef_key, eef_action_key = "observation.state.endpose", "observation.action.endpose"
     s = 2 ** -0.5
-    # Left anchor is +90 degrees around x; relative rotation is +90 degrees around y.
     current_eef = torch.tensor([1., 2., 3., s, s, 0., 0., .2, 4., 5., 6., 1., 0., 0., 0., .8])
-    future_eef = torch.tensor([1.5, 2., 3., .5, .5, .5, .5, .3, 3.5, 5., 6., 1., 0., 0., 0., .7])
+    future_eef = torch.tensor([1.5, 2., 3., s, 0., s, 0., .3, 3.5, 5., 6., 1., 0., 0., 0., .7])
     current_joint = torch.linspace(0, 1, 14)
     future_joint = torch.linspace(1, 0, 14)
     state = {eef_key: current_eef}
@@ -70,7 +69,7 @@ def test_robotwin_endpose_statistics_and_control(tmp_path, monkeypatch, mode):
                         lambda _: SimpleNamespace(meta=meta, hf_dataset=Columns(), num_episodes=1))
     stats = stats_script._compute_one_repo("clean", mode, 2)["payload"]
     assert set(stats) == {eef_key, eef_action_key}
-    expected_rotation = torch.tensor([0, s, 0, s] if mode == "delta" else [.5, .5, .5, .5])
+    expected_rotation = future_eef[3:7]
     torch.testing.assert_close(torch.tensor(stats[eef_action_key]["mean"][3:7]), expected_rotation)
     assert stats[eef_action_key]["mean"][0] == pytest.approx(.5 if mode == "delta" else 1.5)
     assert stats[eef_action_key]["mean"][7] == pytest.approx(.3)
@@ -80,17 +79,21 @@ def test_robotwin_endpose_statistics_and_control(tmp_path, monkeypatch, mode):
     cfg = action_config(action_mode=mode, action_chunk_size=2, load_text_encoder=True)
     path = tmp_path / "stats.json"
     path.write_text(json.dumps({"robotwin": stats}), encoding="utf-8")
-    with pytest.raises(ValueError, match="recompute"):
-        load_codec(tmp_path, cfg, "robotwin")
-    for key in actions:
-        stats[key].update(action_stats_metadata(get_schema("robotwin"), mode))
+    for key in (eef_key, eef_action_key):
+        for start in (3, 11):
+            stats[key]["mean"][start:start + 4] = [0.] * 4
+            stats[key]["std"][start:start + 4] = [1. - 1e-6] * 4
     stats.update({key: {"mean": [0.] * 14, "std": [1.] * 14} for key in ("observation.state", "action")})
     path.write_text(json.dumps({"robotwin": stats}), encoding="utf-8")
     codec = load_codec(tmp_path, cfg, "robotwin")
     meta.stats = stats
     training_codec = ActionCodec(meta, cfg)
     assert training_codec.state_keys == [eef_key] and training_codec.action_keys == [eef_action_key]
-    normalized = training_codec.encode(state, actions)["action"]
+    encoded = training_codec.encode(state, actions)
+    normalized = encoded["action"]
+    for native, model in ((slice(3, 7), slice(3, 7)), (slice(11, 15), slice(10, 14))):
+        torch.testing.assert_close(encoded["state"][model], current_eef[native])
+        torch.testing.assert_close(normalized[0, model], future_eef[native])
     torch.testing.assert_close(normalized, codec.encode(state, actions)["action"])
     assert normalized.shape == (2, 79) and not normalized[:, 17:].any()
     assert codec.action_dims_valid.nonzero().flatten().tolist() == [*range(15), 16]

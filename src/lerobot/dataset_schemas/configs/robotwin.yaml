@@ -3,15 +3,19 @@ robot_type: robotwin
 embodiment_name: aloha
 description: "RoboTwin ALOHA 双臂末端与关节控制"
 
+feature_dims:
+  observation.state.endpose: 16
+  observation.action.endpose: 16
+
 # Legacy 直接使用原始 16 维末端向量：左臂 (xyz, wxyz, 夹爪)，右臂同序。
-# delta 模式对位置做差，四元数和夹爪保留绝对值。先按源 wxyz 列归一化，再重排到模型的 xyzw 槽位。
+# delta 模式对位置做差，四元数和夹爪保留绝对值。按源 wxyz 列归一化，模型槽位也采用 wxyz。
 action_mode: end_effector
 action_mask_spec: [3, -5, 3, -5]
 feature_mapping:
   observation.state: [observation.state.endpose]
   action: [observation.action.endpose]
 
-# 双臂 EEF16。源四元数为 wxyz，模型槽位使用 xyzw。
+# 双臂 EEF16。源字段与模型槽位均使用 wxyz。
 unified_action_mode: end_effector
 unified_action_mask_spec: [3, -5, 3, -5]
 unified_feature_mapping:
@@ -19,12 +23,8 @@ unified_feature_mapping:
   action: [observation.action.endpose]
 
 unified_action_reorder: &unified_robotwin
-  - [0, 3, 0, 3]       # 左腕 xyz
-  - [4, 7, 3, 6]       # 左腕四元数 xyz
-  - [3, 4, 6, 7]       # 左腕四元数 w
-  - [8, 11, 7, 10]     # 右腕 xyz
-  - [12, 15, 10, 13]   # 右腕四元数 xyz
-  - [11, 12, 13, 14]   # 右腕四元数 w
+  - [0, 7, 0, 7]       # 左腕位置 xyz + 四元数 wxyz
+  - [8, 15, 7, 14]     # 右腕位置 xyz + 四元数 wxyz
   - [7, 8, 14, 15]     # 左夹爪
   - [15, 16, 16, 17]   # 右夹爪
 unified_state_reorder: *unified_robotwin
