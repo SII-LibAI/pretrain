@@ -17,7 +17,8 @@ from .experts import ActionExpert, FrozenWanVAE, RGBVideoExpert, MotionDiTExpert
 from .future_3d import Future3DExpert, geometric_feature_loss
 from .initialization import (
     configure_rgb, initialize_action_from_rgb, interpolate_wan_state, load_action_expert_weights,
-    load_action_initialization, load_report, load_world_policy, read_checkpoint, read_openhuman_video_weights,
+    load_action_initialization, load_report, load_world_policy,
+    read_checkpoint, read_openhuman_video_weights,
 )
 from .teacher import OmegaTeacher
 from .text_embeddings import encode_text, validate_text_embedding

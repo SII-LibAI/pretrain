@@ -134,12 +134,13 @@ OpenHuman-WAM 初始化和完整的中训练配置见 [中训练 README](README_
 
 ### RoboTwin Clean 微调
 
-以下示例从新版本的中训练权重开始，也可将 `INIT_CHECKPOINT_PATH` 指向同版 Stage-1 的 `pretrained_model`。动作用 `delta`，同一组参数用于计算统计和训练。
+可以从现有 WSA1.5 中训练权重直接后训练。把 `INIT_CHECKPOINT_PATH` 指向包含 `config.json` 和 `model.safetensors` 的目录，后训练会从第 0 步创建优化器和调度器。下面以 `delta` 为例，统计量、离线文本缓存和训练共用对应的动作模式。
 
 ```bash
 export ROBOTWIN_ROOT=/path/to/RoboTwin-Clean
-export EXTERNAL_STATS_PATH="$PWD/stats/robotwin_eef_delta/stats.json"
 export ACTION_MODE=delta ACTION_CHUNK_SIZE=32 ACTION_FRAME_STRIDE=1
+export EXTERNAL_STATS_PATH="$PWD/stats/robotwin_eef_${ACTION_MODE}/stats.json"
+export TEXT_EMBEDDING_DIR="meta/wsa15-eef72-${ACTION_MODE}"
 export INIT_CHECKPOINT_PATH=/path/to/midtrain/checkpoints/last/pretrained_model
 
 mapfile -t clean_repos < <(
@@ -150,12 +151,19 @@ python util_scripts/compute_norm_stats_multi.py \
   --chunk_size "$ACTION_CHUNK_SIZE" --stride "$ACTION_FRAME_STRIDE" \
   --num_workers 8 --output_file "$EXTERNAL_STATS_PATH"
 
-DATA_ROOT="$ROBOTWIN_ROOT" PROC_PER_NODE=4 \
-LOAD_TEXT_ENCODER=false USE_SUBTASK=false FUTURE_FRAMES=8 FRAME_STRIDE=4 \
+python util_scripts/precompute_wsa1_5_text_embeddings.py \
+  --data-root "$ROBOTWIN_ROOT" --action-mode "$ACTION_MODE" --no-use-subtask \
+  --text-encoder-path "$TEXT_ENCODER_PATH" --tokenizer-path "$TOKENIZER_PATH" \
+  --embedding-dir "$TEXT_EMBEDDING_DIR"
+
+unset RESUME_CONFIG
+export DATA_ROOT="$ROBOTWIN_ROOT" PROC_PER_NODE=4
+export LOAD_TEXT_ENCODER=false USE_SUBTASK=false
+WSA_DRY_RUN=1 bash launch/wsa_1_5_posttrain_robotwin_clean.sh
 bash launch/wsa_1_5_posttrain_robotwin_clean.sh
 ```
 
-`ENABLE_ACTION=false` 可用于 RoboTwin 视频适配。视频适配和动作训练可共用相同的文本缓存，前提是子任务设置和 token 上限一致。RoboTwin 后训练默认逐腕编码，可用 `PACKED_WRIST_ENCODE_SEPARATELY=false` 切换为双腕横拼编码。
+`ENABLE_ACTION=false` 可用于 RoboTwin 视频适配。预计算视频适配的文本缓存时使用 `--action-mode none`。切换到绝对动作后训练时，在生成统计量和缓存前设置 `ACTION_MODE=abs`。RoboTwin 后训练默认逐腕编码，可用 `PACKED_WRIST_ENCODE_SEPARATELY=false` 切换为双腕横拼编码。
 
 统计脚本按 schema 选取原始列。已有 EEF 统计必须使用同样的四元数约定和 `abs` / `delta` 动作表示，并与训练的动作窗口和步幅一致。旧版按原始 `wxyz` 计算的统计需要重新生成。
 

@@ -8,6 +8,9 @@ from torch import nn
 import torch.nn.functional as F
 
 
+ACTION_IO_PREFIXES = ("action_encoder.", "head.")
+
+
 def read_checkpoint(path):
     path = Path(path)
     files = sorted(path.glob("diffusion_pytorch_model*.safetensors")) if path.is_dir() else [path]
@@ -50,12 +53,32 @@ def read_openhuman_video_weights(path):
     raise ValueError(f"OpenHuman-WAM checkpoint has no mot/mixtures.video or dit weights: {path}")
 
 
-def load_action_expert_weights(policy, directory):
-    """Load only WSA Action and its proprioception projection."""
+def load_openhuman_action_backbone(action_expert, path):
+    """Transfer the W0 ActionDiT backbone into the target action space."""
+    payload = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    mot = payload.get("mot") if isinstance(payload, dict) else None
+    prefix = "mixtures.action."
+    if not isinstance(mot, dict) or not any(key.startswith(prefix) for key in mot):
+        raise ValueError(f"Open-HumanWAM checkpoint has no mot/mixtures.action weights: {path}")
+    backbone = {key.removeprefix(prefix): value for key, value in mot.items()
+                if key.startswith(prefix) and not key.removeprefix(prefix).startswith(ACTION_IO_PREFIXES)}
+    target_io = {key: value for key, value in action_expert.state_dict().items()
+                 if key.startswith(ACTION_IO_PREFIXES)}
+    load_report(action_expert, {**backbone, **target_io},
+                name=f"OpenHuman-WAM Action backbone ({path})", strict=True)
+
+
+def load_action_expert_weights(policy, path):
+    """Load a HumanWAM ActionDiT file or a WSA Action checkpoint directory."""
     import json
     from safetensors import safe_open
 
-    directory = Path(directory)
+    directory = Path(path)
+    if directory.is_file():
+        load_openhuman_action_backbone(policy.action_expert, directory)
+        return
+    if not directory.is_dir():
+        raise FileNotFoundError(f"Action initialization checkpoint does not exist: {path}")
     source = json.loads((directory / "config.json").read_text(encoding="utf-8"))
     if source.get("type") != "WSA_1_5" or not source.get("enable_action"):
         raise ValueError("action_init_checkpoint_path requires a trained WSA1.5 Action checkpoint")
@@ -162,21 +185,28 @@ def load_action_initialization(module, directory):
     if not config.get("enable_action", False):
         load_stage1_policy(module, directory)
         return False
+    replace_action = bool(module.config.action_init_checkpoint_path)
     fields = ("max_state_dim", "max_action_dim")
-    if any(config.get(key) != getattr(module.config, key) for key in fields):
+    if not replace_action and any(config.get(key) != getattr(module.config, key) for key in fields):
         raise ValueError("Action checkpoint layout differs; use a matching WSA1.5 checkpoint")
     state = read_checkpoint(directory / "model.safetensors")
     merged = _merge_rgb_lora(module, config, state)
     omitted, restored = _prepare_frozen_text(module, config, state)
     expected = module.state_dict()
+    allowed_missing = {key for key in expected if ".lora_a" in key or ".lora_b" in key}
+    if replace_action:
+        prefixes = ("action_expert.", "proprio_encoder.")
+        state = {key: value for key, value in state.items() if not key.startswith(prefixes)}
+        allowed_missing.update(key for key in expected if key.startswith(prefixes))
     missing, unexpected = expected.keys() - state.keys(), state.keys() - expected.keys()
-    adapters = {key for key in expected if ".lora_a" in key or ".lora_b" in key}
-    if missing != adapters or unexpected:
-        raise ValueError(f"Action initialization mismatch: missing={sorted(missing - adapters)}, unexpected={sorted(unexpected)}")
+    if missing != allowed_missing or unexpected:
+        raise ValueError(f"Action initialization mismatch: missing={sorted(missing - allowed_missing)}, "
+                         f"unexpected={sorted(unexpected)}, unexpectedly_loaded={sorted(allowed_missing - missing)}")
     load_report(module, state, name="Action checkpoint -> post-training", strict=False)
-    logging.info("[WSA init] restored trained Action/Proprio; merged_rgb_lora=%d omitted_frozen_umt5=%d "
-                 "restored_frozen_umt5=%d; optimizer/scheduler/RNG/step start fresh", merged, omitted, restored)
-    return True
+    logging.info("[WSA init] restored WSA Action/Proprio=%s; merged_rgb_lora=%d omitted_frozen_umt5=%d "
+                 "restored_frozen_umt5=%d; optimizer/scheduler/RNG/step start fresh",
+                 not replace_action, merged, omitted, restored)
+    return not replace_action
 
 
 def load_world_policy(module, directory):
@@ -286,15 +316,14 @@ def load_report(module, state, *, name, strict=True):
 def initialize_action_from_rgb(action_expert, source):
     """Transfer the loaded RGB/Wan backbone; only action input/output layers are new."""
     state = action_expert.state_dict()
-    new_layers = ("action_encoder.", "head.")
-    backbone = {key: value for key, value in state.items() if not key.startswith(new_layers)}
+    backbone = {key: value for key, value in state.items() if not key.startswith(ACTION_IO_PREFIXES)}
     converted, _ = interpolate_wan_state(source, backbone, apply_alpha_scaling=True)
     missing = backbone.keys() - converted.keys()
     if missing:
         raise RuntimeError(f"Incomplete Action RGB backbone: missing={sorted(missing)}")
     load_report(action_expert, {**state, **converted}, name="Action <- RGB backbone", strict=True)
     logging.info("[WSA init] Action <- RGB backbone=%d tensors (width interpolation + Alpha Scaling); "
-                 "new layers=%s", len(converted), new_layers)
+                 "new layers=%s", len(converted), ACTION_IO_PREFIXES)
 
 
 class LoRALinear(nn.Linear):

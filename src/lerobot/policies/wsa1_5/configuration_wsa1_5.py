@@ -14,6 +14,11 @@ from .utils.temporal import TemporalLayout
 
 def migrate_saved_policy_config(config):
     """Drop retired fields while checking the MoT layout of legacy checkpoints."""
+    previous_action_path = config.pop("openhuman_action_checkpoint", None)
+    if previous_action_path:
+        if config.get("action_init_checkpoint_path") not in (None, previous_action_path):
+            raise ValueError("Saved config contains two different Action initialization paths")
+        config["action_init_checkpoint_path"] = previous_action_path
     config.pop("goal_sampler_steps", None)
     if config.pop("goal_conditioning", "joint") != "joint":
         raise ValueError("Only joint O/R/M/G mixed-attention 3D conditioning is supported")
@@ -121,8 +126,8 @@ class WSA1_5Config(PreTrainedConfig):
             raise ValueError("Multi-view RGB height must be divisible by 3 for the WSA canvas")
         if self.rgb_view_mode == "multi_view_condition" and self.num_history_frame:
             raise ValueError("multi_view_condition uses current observations and requires num_history_frame=0")
-        if self.init_checkpoint_path and (self.openhuman_video_checkpoint or self.action_init_checkpoint_path):
-            raise ValueError("Use separate video/Action initialization or init_checkpoint_path for a whole WSA policy")
+        if self.init_checkpoint_path and self.openhuman_video_checkpoint:
+            raise ValueError("Use openhuman_video_checkpoint or init_checkpoint_path for video initialization")
         if self.action_init_checkpoint_path and not self.enable_action:
             raise ValueError("action_init_checkpoint_path requires enable_action=true")
         if type(self.enable_action) is not bool:

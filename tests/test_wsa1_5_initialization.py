@@ -57,6 +57,73 @@ def test_openhuman_checkpoint_rejects_missing_video(tmp_path):
         read_openhuman_video_weights(path)
 
 
+def test_wsa_action_directory_overrides_full_checkpoint(tmp_path):
+    from dataclasses import replace
+    from test_wsa1_5_action import action_policy
+
+    base = action_policy(lambda_rgb=1.0)
+    donor = deepcopy(base)
+    with torch.no_grad():
+        donor.action_expert.head.weight.fill_(0.5)
+        donor.proprio_encoder.weight.fill_(0.7)
+        donor.flow.rgb.patch_embedding.weight.fill_(0.9)
+    base.save_pretrained(tmp_path / "base")
+    donor.save_pretrained(tmp_path / "action")
+    config = replace(base.config, init_checkpoint_path=str(tmp_path / "base"),
+                     action_init_checkpoint_path=str(tmp_path / "action"))
+    components = deepcopy(WorldComponents(base.flow, base.future_3d, base.vae))
+    policy = WSA1_5_Policy(config, components=components)
+    torch.testing.assert_close(policy.action_expert.state_dict(), donor.action_expert.state_dict())
+    torch.testing.assert_close(policy.proprio_encoder.state_dict(), donor.proprio_encoder.state_dict())
+    torch.testing.assert_close(policy.flow.rgb.state_dict(), base.flow.rgb.state_dict())
+
+
+@pytest.mark.parametrize("damage", [None, "missing", "shape"])
+def test_openhuman_action_replaces_only_wsa_action_backbone(tmp_path, damage):
+    from dataclasses import replace
+    from test_wsa1_5_action import action_policy
+
+    base = action_policy(lambda_rgb=1.0)
+    with torch.no_grad():
+        for parameter in base.parameters():
+            parameter.fill_(0.2)
+    base.save_pretrained(tmp_path / "wsa")
+    action_state = base.action_expert.state_dict()
+    action = {f"mixtures.action.{key}": torch.full_like(value, 0.5) for key, value in action_state.items()
+              if not key.startswith(("action_encoder.", "head."))}
+    action["mixtures.action.action_encoder.weight"] = torch.ones(base.config.action_hidden_dim, 16)
+    action["mixtures.action.head.weight"] = torch.ones(16, base.config.action_hidden_dim)
+    key = "mixtures.action.blocks.0.ffn.0.weight"
+    if damage == "missing":
+        del action[key]
+    elif damage == "shape":
+        action[key] = action[key][:1]
+    path = tmp_path / "step_010000.pt"
+    torch.save({"mot": {**action, "mixtures.video.extra.weight": torch.ones(1)},
+                "proprio_encoder": {"weight": torch.ones(base.config.text_dim, 16)}}, path)
+    config = replace(base.config, init_checkpoint_path=str(tmp_path / "wsa"),
+                     action_init_checkpoint_path=str(path))
+    components = WorldComponents(base.flow, base.future_3d, base.vae)
+    if damage:
+        with pytest.raises(RuntimeError, match="OpenHuman-WAM Action backbone"):
+            WSA1_5_Policy(config, components=deepcopy(components))
+        return
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(20)
+        fresh = WSA1_5_Policy(config, components=deepcopy(components), initialize_pretrained=False)
+        torch.manual_seed(20)
+        adapted = WSA1_5_Policy(config, components=deepcopy(components))
+    for key, tensor in adapted.state_dict().items():
+        if key.startswith(("action_expert.action_encoder.", "action_expert.head.", "proprio_encoder.")):
+            expected = fresh.state_dict()[key]
+        elif key.startswith("action_expert."):
+            expected = action["mixtures.action." + key.removeprefix("action_expert.")]
+        else:
+            expected = base.state_dict()[key]
+        torch.testing.assert_close(tensor, expected)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_action_wan_backbone_transfers_all_keys_and_keeps_new_io(dtype):
     from lerobot.policies.wsa1_5.experts import ActionExpert

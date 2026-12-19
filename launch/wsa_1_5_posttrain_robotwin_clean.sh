@@ -23,6 +23,8 @@ else
     DATA_ROOT="${DATA_ROOT:-/inspire/hdd/global_user/zhangjianing-253108140206/dataset/RoboTwin-LeRobot-v30-eef}"
     INIT_CHECKPOINT_PATH="${INIT_CHECKPOINT_PATH:-/inspire/hdd/global_user/zhangjianing-253108140206/dataset/model/midtrain-fromhumanwam/2w}"
     ENABLE_ACTION="${ENABLE_ACTION:-true}"
+    ACTION_MODE="${ACTION_MODE:-delta}"
+    ACTION_CHUNK_SIZE="${ACTION_CHUNK_SIZE:-32}"
     WAN_MODEL_PATH="${WAN_MODEL_PATH:-/inspire/hdd/global_user/zhangjianing-253108140206/dataset/model/wan}"
     # 只发现 Clean 数据集
     DATASET_REPO_ID="$(
@@ -31,11 +33,11 @@ else
             -type d \
             -name "aloha-agilex_clean_*" \
             | while IFS= read -r d; do
-                if [[ -d "$d/meta" && -d "$d/videos" ]]; then
+                if [[ -f "$d/meta/info.json" && -d "$d/data" && -d "$d/videos" ]]; then
                     echo "$d"
                 fi
             done \
-            | shuf \
+            | LC_ALL=C sort \
             | tr '\n' ' ' \
             | xargs
     )"
@@ -64,11 +66,11 @@ else
         --policy.enable_3d_queries="${ENABLE_3D_QUERIES:-true}"
         --policy.action_hidden_dim="${ACTION_HIDDEN_DIM:-1024}"
         --policy.action_ffn_dim="${ACTION_FFN_DIM:-4096}"
-        --policy.action_chunk_size="${ACTION_CHUNK_SIZE:-32}"
+        --policy.action_chunk_size="$ACTION_CHUNK_SIZE"
         --policy.action_frame_stride="${ACTION_FRAME_STRIDE:-1}"
         --policy.action_sampler_steps="${ACTION_SAMPLER_STEPS:-12}"
         --policy.num_history_frame=0
-        --policy.action_mode="${ACTION_MODE:-delta}"
+        --policy.action_mode="$ACTION_MODE"
         --policy.rgb_finetune_mode="${RGB_FINETUNE_MODE:-full}"
         --policy.lambda_rgb="${LAMBDA_RGB:-1}"
         --policy.lambda_motion="${LAMBDA_MOTION:-0}"
@@ -102,8 +104,8 @@ else
         --dataset.use_subtask="${USE_SUBTASK:-false}"
         --dataset.image_augment="${IMAGE_AUGMENT:-false}"
         --dataset.object_paste="${OBJECT_PASTE:-false}"
-        --dataset.text_embedding_dir="${TEXT_EMBEDDING_DIR:-meta/wsa15-eef72-delta}"
-        --dataset.external_stats_path="${EXTERNAL_STATS_PATH:-/inspire/hdd/global_user/zhangjianing-253108140206/stats/robotwin/clean-h32-delta/stats.json}"
+        --dataset.text_embedding_dir="${TEXT_EMBEDDING_DIR:-meta/wsa15-eef72-$ACTION_MODE}"
+        --dataset.external_stats_path="${EXTERNAL_STATS_PATH:-/inspire/hdd/global_user/zhangjianing-253108140206/stats/robotwin/clean-h$ACTION_CHUNK_SIZE-$ACTION_MODE/stats.json}"
         --dataset.image_augmentation_config="${IMAGE_AUGMENTATION_CONFIG:-configs/augmentation/robotwin_conservative.yaml}"
         --dataset.dist_loading="${DIST_LOADING:-true}"
         --output_dir="${OUTPUT_DIR:-outputs/wsa1_5_robotwin-from2w/$(date +%Y_%m_%d_%H_%M_%S)}"
@@ -117,6 +119,7 @@ else
         --wandb.enable="${WANDB_ENABLE:-true}"
         --wandb.mode="${WANDB_MODE:-offline}"
     )
+    [[ -z "${ACTION_INIT_CHECKPOINT_PATH:-}" ]] || TRAIN_ARGS+=(--policy.action_init_checkpoint_path="$ACTION_INIT_CHECKPOINT_PATH")
 fi
 NODE_COUNT="${PET_NNODES:-${NODE_COUNT:-1}}"
 NODE_RANK="${PET_NODE_RANK:-${NODE_RANK:-0}}"
